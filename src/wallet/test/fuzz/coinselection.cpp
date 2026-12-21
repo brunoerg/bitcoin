@@ -132,11 +132,6 @@ FUZZ_TARGET(coin_grinder)
         assert(result_srd->GetWeight() >= result_cg->GetWeight());
     }
 
-    auto result_knapsack = KnapsackSolver(group_pos, target, coin_params.m_min_change_target, fast_random_context, MAX_STANDARD_TX_WEIGHT);
-    if (result_knapsack && result_knapsack->GetChange(CHANGE_LOWER, coin_params.m_change_fee) > 0) { // exclude any knapsack solutions that don’t have change, err on excluding
-        assert(result_knapsack->GetWeight() >= result_cg->GetWeight());
-    }
-
     auto result_ll = SelectCoinsLowestLarger(group_pos, target, coin_params.m_min_change_target, fast_random_context, MAX_STANDARD_TX_WEIGHT);
     if (result_ll && result_ll->GetChange(CHANGE_LOWER, coin_params.m_change_fee) > 0) {
         assert(result_ll->GetWeight() >= result_cg->GetWeight());
@@ -356,7 +351,6 @@ FUZZ_TARGET(bnb_finds_min_waste)
 enum class CoinSelectionAlgorithm {
     BNB,
     SRD,
-    KNAPSACK,
     LOWEST_LARGER,
     SMALLEST_FIRST,
 };
@@ -390,7 +384,7 @@ void FuzzCoinSelectionAlgorithm(std::span<const uint8_t> buffer) {
     coin_params.min_viable_change = std::max(change_spend_fee + 1, dust);
 
     int next_locktime{0};
-    CAmount total_balance{CreateCoins(fuzzed_data_provider, utxo_pool, coin_params, next_locktime)};
+    CreateCoins(fuzzed_data_provider, utxo_pool, coin_params, next_locktime);
 
     std::vector<OutputGroup> group_pos;
     GroupCoins(fuzzed_data_provider, utxo_pool, coin_params, /*positive_only=*/true, group_pos);
@@ -427,37 +421,14 @@ void FuzzCoinSelectionAlgorithm(std::span<const uint8_t> buffer) {
         }
     }
 
-    if constexpr (Algorithm == CoinSelectionAlgorithm::KNAPSACK) {
-        std::vector<OutputGroup> group_all;
-        GroupCoins(fuzzed_data_provider, utxo_pool, coin_params, /*positive_only=*/false, group_all);
-
-        for (const OutputGroup& group : group_all) {
-            const CoinEligibilityFilter filter{fuzzed_data_provider.ConsumeIntegral<int>(), fuzzed_data_provider.ConsumeIntegral<int>(), fuzzed_data_provider.ConsumeIntegral<uint64_t>()};
-            (void)group.EligibleForSpending(filter);
-        }
-
-        CAmount change_target{GenerateChangeTarget(target, coin_params.m_change_fee, fast_random_context)};
-        auto result_knapsack = KnapsackSolver(group_all, target, change_target, fast_random_context, max_selection_weight);
-        // If the total balance is sufficient for the target and we are not using
-        // effective values, Knapsack should always find a solution (unless the selection exceeded the max tx weight).
-        if (total_balance >= target && subtract_fee_outputs && !HasErrorMsg(result_knapsack)) {
-            assert(result_knapsack);
-        }
-        if (result_knapsack) {
-            result = *result_knapsack;
-            assert(result_knapsack->GetSelectedValue() >= target);
-            assert(result_knapsack->GetWeight() <= max_selection_weight);
-            result_knapsack->SetBumpFeeDiscount(ConsumeMoney(fuzzed_data_provider));
-            result_knapsack->RecalculateWaste(coin_params.min_viable_change, coin_params.m_cost_of_change, coin_params.m_change_fee);
-            (void)result_knapsack->GetShuffledInputVector();
-            (void)result_knapsack->GetInputSet();
-        }
-    }
-
     if constexpr (Algorithm == CoinSelectionAlgorithm::LOWEST_LARGER) {
         // Lowest Larger runs on the mixed pool, which may contain negative effective values
         std::vector<OutputGroup> group_all;
         GroupCoins(fuzzed_data_provider, utxo_pool, coin_params, /*positive_only=*/false, group_all);
+        for (const OutputGroup& group : group_all) {
+            const CoinEligibilityFilter filter{fuzzed_data_provider.ConsumeIntegral<int>(), fuzzed_data_provider.ConsumeIntegral<int>(), fuzzed_data_provider.ConsumeIntegral<uint64_t>()};
+            (void)group.EligibleForSpending(filter);
+        }
         const CAmount change_target{GenerateChangeTarget(target, coin_params.m_change_fee, fast_random_context)};
         const bool allow_all_smaller{fuzzed_data_provider.ConsumeBool()};
         auto result_ll = SelectCoinsLowestLarger(group_all, target, change_target, fast_random_context, max_selection_weight, allow_all_smaller);
@@ -635,10 +606,6 @@ FUZZ_TARGET(coinselection_bnb) {
 
 FUZZ_TARGET(coinselection_srd) {
     FuzzCoinSelectionAlgorithm<CoinSelectionAlgorithm::SRD>(buffer);
-}
-
-FUZZ_TARGET(coinselection_knapsack) {
-    FuzzCoinSelectionAlgorithm<CoinSelectionAlgorithm::KNAPSACK>(buffer);
 }
 
 FUZZ_TARGET(coinselection_lowest_larger) {

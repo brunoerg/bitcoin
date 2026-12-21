@@ -310,7 +310,6 @@ typedef std::map<CoinEligibilityFilter, OutputGroupTypeMap> FilteredOutputGroups
 enum class SelectionAlgorithm : uint8_t
 {
     BNB = 0,
-    KNAPSACK = 1,
     SRD = 2,
     CG = 3,
     MANUAL = 4,
@@ -534,10 +533,6 @@ util::Result<SelectionResult> SelectCoinsSmallestFirst(const std::vector<OutputG
  * @returns The pruned selection if at least one group was removed, otherwise, std::nullopt
  */
 std::optional<SelectionResult> PruneSelection(const SelectionResult& selection, const std::vector<OutputGroup>& utxo_pool, const CoinSelectionParams& params);
-
-// Original coin selection algorithm (no longer used by the wallet; kept for tests and benchmarks)
-util::Result<SelectionResult> KnapsackSolver(std::vector<OutputGroup>& groups, const CAmount& nTargetValue,
-                                             CAmount change_target, FastRandomContext& rng, int max_selection_weight);
 } // namespace wallet
 
 #endif // BITCOIN_WALLET_COINSELECTION_H

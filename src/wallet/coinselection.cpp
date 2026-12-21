@@ -11,8 +11,6 @@
 #include <policy/feerate.h>
 #include <util/check.h>
 #include <util/feefrac.h>
-#include <util/log.h>
-#include <util/moneystr.h>
 
 #include <algorithm>
 #include <functional>
@@ -872,165 +870,6 @@ std::optional<SelectionResult> PruneSelection(const SelectionResult& selection, 
     return result;
 }
 
-/** Find a subset of the OutputGroups that is at least as large as, but as close as possible to, the
- * target amount; solve subset sum.
- * @param[in]   groups          OutputGroups to choose from, sorted by value in descending order.
- * @param[in]   nTotalLower     Total (effective) value of the UTXOs in groups.
- * @param[in]   nTargetValue    Subset sum target, not including change.
- * @param[out]  vfBest          Boolean vector representing the subset chosen that is closest to
- *                              nTargetValue, with indices corresponding to groups. If the ith
- *                              entry is true, that means the ith group in groups was selected.
- * @param[out]  nBest           Total amount of subset chosen that is closest to nTargetValue.
- * @param[in]   max_selection_weight  The maximum allowed weight for a selection result to be valid.
- * @param[in]   iterations      Maximum number of tries.
- */
-static void ApproximateBestSubset(FastRandomContext& insecure_rand, const std::vector<OutputGroup>& groups,
-                                  const CAmount& nTotalLower, const CAmount& nTargetValue,
-                                  std::vector<char>& vfBest, CAmount& nBest, int max_selection_weight, int iterations = 1000)
-{
-    std::vector<char> vfIncluded;
-
-    // Worst case "best" approximation is just all of the groups.
-    vfBest.assign(groups.size(), true);
-    nBest = nTotalLower;
-
-    for (int nRep = 0; nRep < iterations && nBest != nTargetValue; nRep++)
-    {
-        vfIncluded.assign(groups.size(), false);
-        CAmount nTotal = 0;
-        int selected_coins_weight{0};
-        bool fReachedTarget = false;
-        for (int nPass = 0; nPass < 2 && !fReachedTarget; nPass++)
-        {
-            for (unsigned int i = 0; i < groups.size(); i++)
-            {
-                //The solver here uses a randomized algorithm,
-                //the randomness serves no real security purpose but is just
-                //needed to prevent degenerate behavior and it is important
-                //that the rng is fast. We do not use a constant random sequence,
-                //because there may be some privacy improvement by making
-                //the selection random.
-                if (nPass == 0 ? insecure_rand.randbool() : !vfIncluded[i])
-                {
-                    nTotal += groups[i].GetSelectionAmount();
-                    selected_coins_weight += groups[i].m_weight;
-                    vfIncluded[i] = true;
-                    if (nTotal >= nTargetValue && selected_coins_weight <= max_selection_weight) {
-                        fReachedTarget = true;
-                        // If the total is between nTargetValue and nBest, it's our new best
-                        // approximation.
-                        if (nTotal < nBest)
-                        {
-                            nBest = nTotal;
-                            vfBest = vfIncluded;
-                        }
-                        nTotal -= groups[i].GetSelectionAmount();
-                        selected_coins_weight -= groups[i].m_weight;
-                        vfIncluded[i] = false;
-                    }
-                }
-            }
-        }
-    }
-}
-
-util::Result<SelectionResult> KnapsackSolver(std::vector<OutputGroup>& groups, const CAmount& nTargetValue,
-                                             CAmount change_target, FastRandomContext& rng, int max_selection_weight)
-{
-    SelectionResult result(nTargetValue, SelectionAlgorithm::KNAPSACK);
-
-    bool max_weight_exceeded{false};
-    // List of values less than target
-    std::optional<OutputGroup> lowest_larger;
-    // Groups with selection amount smaller than the target and any change we might produce.
-    // Don't include groups larger than this, because they will only cause us to overshoot.
-    std::vector<OutputGroup> applicable_groups;
-    CAmount nTotalLower = 0;
-
-    std::shuffle(groups.begin(), groups.end(), rng);
-
-    for (const OutputGroup& group : groups) {
-        if (group.m_weight > max_selection_weight) {
-            max_weight_exceeded = true;
-            continue;
-        }
-        if (group.GetSelectionAmount() == nTargetValue) {
-            result.AddInput(group);
-            return result;
-        } else if (group.GetSelectionAmount() < nTargetValue + change_target) {
-            applicable_groups.push_back(group);
-            nTotalLower += group.GetSelectionAmount();
-        } else if (!lowest_larger || group.GetSelectionAmount() < lowest_larger->GetSelectionAmount()) {
-            lowest_larger = group;
-        }
-    }
-
-    if (nTotalLower == nTargetValue) {
-        for (const auto& group : applicable_groups) {
-            result.AddInput(group);
-        }
-        if (result.GetWeight() <= max_selection_weight) return result;
-        else max_weight_exceeded = true;
-
-        // Try something else
-        result.Clear();
-    }
-
-    if (nTotalLower < nTargetValue) {
-        if (!lowest_larger) {
-            if (max_weight_exceeded) return ErrorMaxWeightExceeded();
-            return util::Error();
-        }
-        result.AddInput(*lowest_larger);
-        return result;
-    }
-
-    // Solve subset sum by stochastic approximation
-    std::sort(applicable_groups.begin(), applicable_groups.end(), descending);
-    std::vector<char> vfBest;
-    CAmount nBest;
-
-    ApproximateBestSubset(rng, applicable_groups, nTotalLower, nTargetValue, vfBest, nBest, max_selection_weight);
-    if (nBest != nTargetValue && nTotalLower >= nTargetValue + change_target) {
-        ApproximateBestSubset(rng, applicable_groups, nTotalLower, nTargetValue + change_target, vfBest, nBest, max_selection_weight);
-    }
-
-    // If we have a bigger coin and (either the stochastic approximation didn't find a good solution,
-    //                                   or the next bigger coin is closer), return the bigger coin
-    if (lowest_larger &&
-        ((nBest != nTargetValue && nBest < nTargetValue + change_target) || lowest_larger->GetSelectionAmount() <= nBest)) {
-        result.AddInput(*lowest_larger);
-    } else {
-        for (unsigned int i = 0; i < applicable_groups.size(); i++) {
-            if (vfBest[i]) {
-                result.AddInput(applicable_groups[i]);
-            }
-        }
-
-        // If the result exceeds the maximum allowed size, return closest UTXO above the target
-        if (result.GetWeight() > max_selection_weight) {
-            // No coin above target, nothing to do.
-            if (!lowest_larger) return ErrorMaxWeightExceeded();
-
-            // Return closest UTXO above target
-            result.Clear();
-            result.AddInput(*lowest_larger);
-        }
-
-        if (util::log::ShouldDebugLog(BCLog::SELECTCOINS)) {
-            std::string log_message{"Coin selection best subset: "};
-            for (unsigned int i = 0; i < applicable_groups.size(); i++) {
-                if (vfBest[i]) {
-                    log_message += strprintf("%s ", FormatMoney(applicable_groups[i].m_value));
-                }
-            }
-            LogDebug(BCLog::SELECTCOINS, "%stotal %s\n", log_message, FormatMoney(nBest));
-        }
-    }
-    Assume(result.GetWeight() <= max_selection_weight);
-    return result;
-}
-
 /******************************************************************************
 
  OutputGroup
@@ -1243,7 +1082,6 @@ std::string GetAlgorithmName(const SelectionAlgorithm algo)
     switch (algo)
     {
     case SelectionAlgorithm::BNB: return "bnb";
-    case SelectionAlgorithm::KNAPSACK: return "knapsack";
     case SelectionAlgorithm::SRD: return "srd";
     case SelectionAlgorithm::CG: return "cg";
     case SelectionAlgorithm::MANUAL: return "manual";

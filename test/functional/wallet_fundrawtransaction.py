@@ -1038,7 +1038,7 @@ class RawTransactionsTest(BitcoinTestFramework):
         self.nodes[0].sendrawtransaction(signedtx['hex'])
 
     def test_transaction_too_large(self):
-        self.log.info("Test fundrawtx where BnB solution would result in a too large transaction, but Knapsack would not")
+        self.log.info("Test fundrawtx where BnB solution would result in a too large transaction, but another algorithm's would not")
         self.nodes[0].createwallet("large")
         wallet = self.nodes[0].get_wallet_rpc(self.default_wallet_name)
         recipient = self.nodes[0].get_wallet_rpc("large")
@@ -1048,7 +1048,7 @@ class RawTransactionsTest(BitcoinTestFramework):
         # Make 1500 0.1 BTC outputs. The amount that we target for funding is in
         # the BnB range when these outputs are used.  However if these outputs
         # are selected, the transaction will end up being too large, so it
-        # shouldn't use BnB and instead fall back to Knapsack but that behavior
+        # shouldn't use BnB and instead fall back to another algorithm but that behavior
         # is not implemented yet. For now we just check that we get an error.
         # First, force the wallet to bulk-generate the addresses we'll need.
         recipient.keypoolrefill(1500)
