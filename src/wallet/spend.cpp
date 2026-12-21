@@ -758,12 +758,7 @@ util::Result<SelectionResult> ChooseSelectionResult(interfaces::Chain& chain, co
         return util::Error{_("Maximum transaction weight is too low, can not accommodate change output")};
     }
 
-    // The knapsack solver has some legacy behavior where it will spend dust outputs. We retain this behavior, so don't filter for positive only here.
-    if (auto knapsack_result{KnapsackSolver(groups.mixed_group, nTargetValue, coin_selection_params.m_min_change_target, coin_selection_params.rng_fast, max_selection_weight)}) {
-        results.push_back(*knapsack_result);
-    } else append_error(std::move(knapsack_result));
-
-    if (coin_selection_params.m_effective_feerate > CFeeRate{3 * coin_selection_params.m_long_term_feerate}) { // Minimize input set for feerates of at least 3×LTFRE (default: 30 ṩ/vB+)
+    if (coin_selection_params.m_effective_feerate > coin_selection_params.m_long_term_feerate) { // Minimize input set above LTFRE (default: >10 ṩ/vB)
         if (auto cg_result{CoinGrinder(groups.positive_group, nTargetValue, coin_selection_params.m_min_change_target, max_selection_weight)}) {
             cg_result->RecalculateWaste(coin_selection_params.min_viable_change, coin_selection_params.m_cost_of_change, coin_selection_params.m_change_fee);
             results.push_back(*cg_result);
@@ -775,6 +770,14 @@ util::Result<SelectionResult> ChooseSelectionResult(interfaces::Chain& chain, co
     if (auto srd_result{SelectCoinsSRD(groups.positive_group, nTargetValue, coin_selection_params.m_change_fee, coin_selection_params.rng_fast, max_selection_weight)}) {
         results.push_back(*srd_result);
     } else append_error(std::move(srd_result));
+
+    // Lowest Larger: an exact single-UTXO match, or the smallest single UTXO covering the target plus change target.
+    // When no other algorithm succeeded (sweeps and near-total spends that cannot leave change), also allow combining
+    // smaller UTXOs (running on the mixed pool so exact sweeps still include negative-effective-value UTXOs).
+    const bool allow_all_smaller{results.empty()};
+    if (auto ll_result{SelectCoinsLowestLarger(groups.mixed_group, nTargetValue, coin_selection_params.m_min_change_target, coin_selection_params.rng_fast, max_selection_weight, allow_all_smaller)}) {
+        results.push_back(*ll_result);
+    } else append_error(std::move(ll_result));
 
     if (results.empty()) {
         // No solution found, retrieve the first explicit error (if any).
@@ -815,9 +818,9 @@ util::Result<SelectionResult> ChooseSelectionResult(interfaces::Chain& chain, co
     // Above the long-term feerate, every unnecessary input costs more now than later: drop those whose removal lowers the waste
     if (coin_selection_params.m_effective_feerate > coin_selection_params.m_long_term_feerate) {
         // PruneSelection needs the pool the selection was made from, and the positive and mixed pools may group
-        // the same outputs differently. Only Knapsack runs on the mixed pool: a selection matched against
+        // the same outputs differently. Only Lowest Larger runs on the mixed pool: a selection matched against
         // the wrong pool is silently left unpruned.
-        const auto& pool{best.GetAlgo() == SelectionAlgorithm::KNAPSACK ? groups.mixed_group : groups.positive_group};
+        const auto& pool{best.GetAlgo() == SelectionAlgorithm::LOWEST_LARGER ? groups.mixed_group : groups.positive_group};
         if (auto pruned{PruneSelection(best, pool, coin_selection_params)}) {
             if (apply_bump_fee_discount(*pruned) && *pruned < best) return *pruned;
         }

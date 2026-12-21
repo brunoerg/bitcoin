@@ -10,6 +10,7 @@
 #include <interfaces/chain.h>
 #include <policy/feerate.h>
 #include <util/check.h>
+#include <util/feefrac.h>
 #include <util/log.h>
 #include <util/moneystr.h>
 
@@ -669,6 +670,108 @@ util::Result<SelectionResult> SelectCoinsSRD(const std::vector<OutputGroup>& utx
     return max_tx_weight_exceeded ? ErrorMaxWeightExceeded() : util::Error();
 }
 
+util::Result<SelectionResult> SelectCoinsLowestLarger(const std::vector<OutputGroup>& utxo_pool, CAmount selection_target, CAmount change_target,
+                                                      FastRandomContext& rng, int max_selection_weight, bool allow_all_smaller)
+{
+    if (!Assume(selection_target > 0) || !Assume(change_target >= 0)) return util::Error();
+
+    const CAmount target_with_change{selection_target + change_target};
+    const OutputGroup* exact_match{nullptr};
+    // Number of OutputGroups matching selection_target seen so far, for uniform tie breaking
+    uint64_t exact_match_ties{0};
+    const OutputGroup* lowest_larger{nullptr};
+    // Number of OutputGroups tied with lowest_larger's amount seen so far, for uniform tie breaking
+    uint64_t lowest_larger_ties{0};
+    // The OutputGroups smaller than selection_target + change_target
+    CAmount smaller_amount{0};
+    CAmount positive_smaller_amount{0};
+    int64_t smaller_weight{0};
+    bool max_weight_exceeded{false};
+    for (const OutputGroup& group : utxo_pool) {
+        if (group.m_weight > max_selection_weight) {
+            max_weight_exceeded = true;
+            continue;
+        }
+        const CAmount amount{group.GetSelectionAmount()};
+        if (amount == selection_target) {
+            if (rng.randrange(++exact_match_ties) == 0) exact_match = &group;
+            continue;
+        }
+        if (exact_match) continue;
+        if (amount < target_with_change) {
+            smaller_amount += amount;
+            if (amount > 0) positive_smaller_amount += amount;
+            smaller_weight += group.m_weight;
+        } else if (!lowest_larger || amount < lowest_larger->GetSelectionAmount()) {
+            lowest_larger = &group;
+            lowest_larger_ties = 1;
+        } else if (amount == lowest_larger->GetSelectionAmount() && rng.randrange(++lowest_larger_ties) == 0) {
+            lowest_larger = &group;
+        }
+    }
+
+    SelectionResult result(selection_target, SelectionAlgorithm::LOWEST_LARGER);
+    if (exact_match) {
+        result.AddInput(*exact_match);
+        return result;
+    }
+    // The smaller groups together match the target exactly: no change, no excess (preserves exact sweeps including dust)
+    if (allow_all_smaller && smaller_amount == selection_target && smaller_weight <= max_selection_weight) {
+        for (const OutputGroup& group : utxo_pool) {
+            if (group.m_weight <= max_selection_weight && group.GetSelectionAmount() < target_with_change) result.AddInput(group);
+        }
+        return result;
+    }
+    if (lowest_larger) {
+        result.AddInput(*lowest_larger);
+        return result;
+    }
+    if (!allow_all_smaller || positive_smaller_amount < selection_target) {
+        return max_weight_exceeded ? ErrorMaxWeightExceeded() : util::Error();
+    }
+
+    // Fallback when no single group covers target + change_target and all other algorithms failed:
+    // greedily pack positive-amount smaller groups within max_selection_weight until selection_target is reached,
+    // avoiding sweeping unnecessary dust or failing all-or-nothing under tight weight limits.
+    std::vector<const OutputGroup*> candidates;
+    for (const OutputGroup& group : utxo_pool) {
+        if (group.m_weight <= max_selection_weight && group.GetSelectionAmount() > 0 && group.GetSelectionAmount() < target_with_change) {
+            candidates.push_back(&group);
+        }
+    }
+
+    auto greedy_pack = [&](bool by_density) -> std::optional<SelectionResult> {
+        if (by_density) {
+            std::ranges::sort(candidates, [](const OutputGroup* a, const OutputGroup* b) {
+                const auto lhs = FeeFrac::Mul(a->GetSelectionAmount(), std::max(0, b->m_weight));
+                const auto rhs = FeeFrac::Mul(b->GetSelectionAmount(), std::max(0, a->m_weight));
+                if (lhs != rhs) return lhs > rhs;
+                return std::pair{a->GetSelectionAmount(), -a->m_weight} > std::pair{b->GetSelectionAmount(), -b->m_weight};
+            });
+        } else {
+            std::ranges::sort(candidates, [](const OutputGroup* a, const OutputGroup* b) {
+                return std::pair{a->GetSelectionAmount(), -a->m_weight} > std::pair{b->GetSelectionAmount(), -b->m_weight};
+            });
+        }
+        SelectionResult packed(selection_target, SelectionAlgorithm::LOWEST_LARGER);
+        CAmount selected_amount{0};
+        for (const OutputGroup* group : candidates) {
+            if (int64_t{packed.GetWeight()} + group->m_weight > max_selection_weight) {
+                max_weight_exceeded = true;
+                continue;
+            }
+            packed.AddInput(*group);
+            selected_amount += group->GetSelectionAmount();
+            if (selected_amount >= selection_target) return packed;
+        }
+        return std::nullopt;
+    };
+
+    if (auto packed = greedy_pack(/*by_density=*/false)) return *packed;
+    if (auto packed = greedy_pack(/*by_density=*/true)) return *packed;
+    return max_weight_exceeded ? ErrorMaxWeightExceeded() : util::Error();
+}
+
 std::optional<SelectionResult> PruneSelection(const SelectionResult& selection, const std::vector<OutputGroup>& utxo_pool, const CoinSelectionParams& params)
 {
     // Find the groups that make up the selection
@@ -1114,6 +1217,7 @@ std::string GetAlgorithmName(const SelectionAlgorithm algo)
     case SelectionAlgorithm::SRD: return "srd";
     case SelectionAlgorithm::CG: return "cg";
     case SelectionAlgorithm::MANUAL: return "manual";
+    case SelectionAlgorithm::LOWEST_LARGER: return "lowest_larger";
     } // no default case, so the compiler can warn about missing cases
     AssertUnreachable();
 }

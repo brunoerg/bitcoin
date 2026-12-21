@@ -12,6 +12,7 @@
 #include <test/fuzz/util.h>
 #include <test/util/setup_common.h>
 #include <util/check.h>
+#include <util/feefrac.h>
 
 #include <algorithm>
 #include <numeric>
@@ -134,6 +135,11 @@ FUZZ_TARGET(coin_grinder)
     auto result_knapsack = KnapsackSolver(group_pos, target, coin_params.m_min_change_target, fast_random_context, MAX_STANDARD_TX_WEIGHT);
     if (result_knapsack && result_knapsack->GetChange(CHANGE_LOWER, coin_params.m_change_fee) > 0) { // exclude any knapsack solutions that don’t have change, err on excluding
         assert(result_knapsack->GetWeight() >= result_cg->GetWeight());
+    }
+
+    auto result_ll = SelectCoinsLowestLarger(group_pos, target, coin_params.m_min_change_target, fast_random_context, MAX_STANDARD_TX_WEIGHT);
+    if (result_ll && result_ll->GetChange(CHANGE_LOWER, coin_params.m_change_fee) > 0) {
+        assert(result_ll->GetWeight() >= result_cg->GetWeight());
     }
 }
 
@@ -346,6 +352,7 @@ enum class CoinSelectionAlgorithm {
     BNB,
     SRD,
     KNAPSACK,
+    LOWEST_LARGER,
 };
 
 template<CoinSelectionAlgorithm Algorithm>
@@ -441,6 +448,102 @@ void FuzzCoinSelectionAlgorithm(std::span<const uint8_t> buffer) {
         }
     }
 
+    if constexpr (Algorithm == CoinSelectionAlgorithm::LOWEST_LARGER) {
+        // Lowest Larger runs on the mixed pool, which may contain negative effective values
+        std::vector<OutputGroup> group_all;
+        GroupCoins(fuzzed_data_provider, utxo_pool, coin_params, /*positive_only=*/false, group_all);
+        const CAmount change_target{GenerateChangeTarget(target, coin_params.m_change_fee, fast_random_context)};
+        const bool allow_all_smaller{fuzzed_data_provider.ConsumeBool()};
+        auto result_ll = SelectCoinsLowestLarger(group_all, target, change_target, fast_random_context, max_selection_weight, allow_all_smaller);
+
+        // Reference: classify the groups that fit the weight limit
+        CAmount smaller_amount{0};
+        CAmount positive_smaller_amount{0};
+        int64_t smaller_weight{0};
+        bool exact_exists{false};
+        bool any_too_heavy{false};
+        std::optional<CAmount> lowest_larger;
+        std::vector<const OutputGroup*> pos_smaller;
+        for (const OutputGroup& group : group_all) {
+            if (group.m_weight > max_selection_weight) {
+                any_too_heavy = true;
+                continue;
+            }
+            const CAmount amount{group.GetSelectionAmount()};
+            if (amount == target) exact_exists = true;
+            if (amount < target + change_target) {
+                smaller_amount += amount;
+                smaller_weight += group.m_weight;
+                if (amount > 0) {
+                    positive_smaller_amount += amount;
+                    pos_smaller.push_back(&group);
+                }
+            } else if (!lowest_larger || amount < *lowest_larger) {
+                lowest_larger = amount;
+            }
+        }
+        const bool exact_sum_fit{allow_all_smaller && smaller_amount == target && smaller_weight <= max_selection_weight};
+        auto ref_pack = [&](bool by_density) -> std::optional<std::pair<CAmount, int64_t>> {
+            auto cands = pos_smaller;
+            if (by_density) {
+                std::ranges::sort(cands, [](const OutputGroup* a, const OutputGroup* b) {
+                    const auto lhs = FeeFrac::Mul(a->GetSelectionAmount(), std::max(0, b->m_weight));
+                    const auto rhs = FeeFrac::Mul(b->GetSelectionAmount(), std::max(0, a->m_weight));
+                    if (lhs != rhs) return lhs > rhs;
+                    return std::pair{a->GetSelectionAmount(), -a->m_weight} > std::pair{b->GetSelectionAmount(), -b->m_weight};
+                });
+            } else {
+                std::ranges::sort(cands, [](const OutputGroup* a, const OutputGroup* b) {
+                    return std::pair{a->GetSelectionAmount(), -a->m_weight} > std::pair{b->GetSelectionAmount(), -b->m_weight};
+                });
+            }
+            CAmount acc{0};
+            int64_t w{0};
+            for (const OutputGroup* g : cands) {
+                if (w + g->m_weight > max_selection_weight) continue;
+                acc += g->GetSelectionAmount();
+                w += g->m_weight;
+                if (acc >= target) return std::pair{acc, w};
+            }
+            return std::nullopt;
+        };
+        std::optional<std::pair<CAmount, int64_t>> packed_ref;
+        if (allow_all_smaller && !exact_exists && !exact_sum_fit && !lowest_larger && positive_smaller_amount >= target) {
+            packed_ref = ref_pack(/*by_density=*/false);
+            if (!packed_ref) packed_ref = ref_pack(/*by_density=*/true);
+        }
+        assert(bool(result_ll) == (exact_exists || exact_sum_fit || lowest_larger || packed_ref));
+        if (!result_ll) {
+            assert(HasErrorMsg(result_ll) == (any_too_heavy || (allow_all_smaller && positive_smaller_amount >= target)));
+        }
+        if (result_ll) {
+            // GetSelectionAmount() is the effective value, or the nominal value when subtracting fees from outputs
+            const CAmount selected{subtract_fee_outputs ? result_ll->GetSelectedValue() : result_ll->GetSelectedEffectiveValue()};
+            assert(selected >= target);
+            assert(result_ll->GetWeight() <= max_selection_weight);
+            assert(result_ll->GetAlgo() == SelectionAlgorithm::LOWEST_LARGER);
+            const auto matches_single_group = [&](CAmount expected_amount) {
+                return std::ranges::any_of(group_all, [&](const OutputGroup& g) {
+                    if (g.m_weight > max_selection_weight || g.GetSelectionAmount() != expected_amount || g.m_outputs.size() != result_ll->GetInputSet().size()) return false;
+                    return std::ranges::all_of(g.m_outputs, [&](const auto& out) { return result_ll->GetInputSet().contains(out); });
+                });
+            };
+            if (exact_exists) {
+                assert(selected == target && matches_single_group(target));
+            } else if (exact_sum_fit) {
+                assert(selected == target && result_ll->GetWeight() == smaller_weight);
+            } else if (lowest_larger) {
+                // A single group (which may hold several outputs): the smallest one covering target plus change target
+                assert(selected == *lowest_larger && matches_single_group(*lowest_larger));
+            } else {
+                assert(packed_ref && selected == packed_ref->first && result_ll->GetWeight() == packed_ref->second);
+            }
+            result_ll->SetBumpFeeDiscount(ConsumeMoney(fuzzed_data_provider));
+            result_ll->RecalculateWaste(coin_params.min_viable_change, coin_params.m_cost_of_change, coin_params.m_change_fee);
+            result = *result_ll;
+        }
+    }
+
     std::vector<COutput> utxos;
     CAmount new_total_balance{CreateCoins(fuzzed_data_provider, utxos, coin_params, next_locktime)};
     if (new_total_balance > 0) {
@@ -480,6 +583,10 @@ FUZZ_TARGET(coinselection_srd) {
 
 FUZZ_TARGET(coinselection_knapsack) {
     FuzzCoinSelectionAlgorithm<CoinSelectionAlgorithm::KNAPSACK>(buffer);
+}
+
+FUZZ_TARGET(coinselection_lowest_larger) {
+    FuzzCoinSelectionAlgorithm<CoinSelectionAlgorithm::LOWEST_LARGER>(buffer);
 }
 
 // PruneSelection is not a coin selection algorithm but a pass over an existing selection. Prune arbitrary funded

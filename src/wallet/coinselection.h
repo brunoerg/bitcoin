@@ -136,7 +136,7 @@ struct CoinSelectionParams {
     int change_output_size = 0;
     /** Size of the input to spend a change output in virtual bytes. */
     int change_spend_size = 0;
-    /** Minimum change to target in Knapsack solver and CoinGrinder:
+    /** Minimum change to target in Lowest Larger and CoinGrinder:
      * select coins to cover the payment and at least this value of change. */
     CAmount m_min_change_target{0};
     /** Minimum amount for creating a change output.
@@ -314,6 +314,7 @@ enum class SelectionAlgorithm : uint8_t
     SRD = 2,
     CG = 3,
     MANUAL = 4,
+    LOWEST_LARGER = 5,
 };
 
 std::string GetAlgorithmName(SelectionAlgorithm algo);
@@ -469,6 +470,35 @@ util::Result<SelectionResult> CoinGrinder(std::vector<OutputGroup>& utxo_pool, c
 util::Result<SelectionResult> SelectCoinsSRD(const std::vector<OutputGroup>& utxo_pool, CAmount target_value, CAmount change_fee, FastRandomContext& rng,
                                              int max_selection_weight);
 
+/** Select coins by Lowest Larger. If one or more OutputGroups' amount equals the selection target,
+ * one of them is selected (ties broken randomly). Otherwise, if allow_all_smaller is true and all
+ * eligible OutputGroups smaller than selection_target + change_target sum to selection_target
+ * within the weight limit, all of those smaller groups are selected (preserving exact full-wallet
+ * sweeps, including negative-effective-value dust). Otherwise, the OutputGroup with the smallest
+ * amount covering selection_target + change_target is selected (ties broken randomly). If no single
+ * OutputGroup is that large and allow_all_smaller is true, positive-amount smaller OutputGroups are
+ * greedily packed within max_selection_weight until selection_target is reached: first in descending
+ * amount order (ties: lighter first), falling back to descending value-to-weight density if the
+ * first pass exceeds max_selection_weight. OutputGroups heavier than max_selection_weight are
+ * ignored.
+ *
+ * The common single-group path runs in O(n) time and O(1) auxiliary memory, drawing randomness only
+ * to break ties. The multi-group fallback (only reached when allow_all_smaller is true and no single
+ * group suffices) runs in O(n log n) time and O(n) memory.
+ *
+ * @param[in]  utxo_pool    The OutputGroups eligible for selection, which may include negative effective values
+ *                          (included only in an exact-sum sweep of all smaller groups)
+ * @param[in]  selection_target The target value to select for (must be > 0)
+ * @param[in]  change_target The minimum change amount the single group should leave (m_min_change_target, must be >= 0)
+ * @param[in]  rng The randomness source to break ties
+ * @param[in]  max_selection_weight The maximum allowed weight for a selection result to be valid
+ * @param[in]  allow_all_smaller Whether combining smaller groups is allowed (e.g. false when another
+ *                               algorithm already found a solution)
+ * @returns If successful, a valid SelectionResult, otherwise, util::Error
+ */
+util::Result<SelectionResult> SelectCoinsLowestLarger(const std::vector<OutputGroup>& utxo_pool, CAmount selection_target, CAmount change_target,
+                                                      FastRandomContext& rng, int max_selection_weight, bool allow_all_smaller = true);
+
 /** Remove unnecessary OutputGroups from a selection. Groups of `selection` are visited in descending order of amount
  * (ties: higher waste first, then heavier first) and each is dropped if the remaining groups still cover the selection
  * target and the waste strictly decreases. Drops that would produce change below CHANGE_LOWER are skipped so pruning
@@ -488,7 +518,7 @@ util::Result<SelectionResult> SelectCoinsSRD(const std::vector<OutputGroup>& utx
  */
 std::optional<SelectionResult> PruneSelection(const SelectionResult& selection, const std::vector<OutputGroup>& utxo_pool, const CoinSelectionParams& params);
 
-// Original coin selection algorithm as a fallback
+// Original coin selection algorithm (no longer used by the wallet; kept for tests and benchmarks)
 util::Result<SelectionResult> KnapsackSolver(std::vector<OutputGroup>& groups, const CAmount& nTargetValue,
                                              CAmount change_target, FastRandomContext& rng, int max_selection_weight);
 } // namespace wallet

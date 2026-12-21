@@ -321,6 +321,159 @@ BOOST_AUTO_TEST_CASE(srd_test)
     }
 }
 
+static void TestLowestLargerSuccess(std::string test_title, std::vector<OutputGroup>& utxo_pool, const CAmount& selection_target, const CAmount& change_target,
+                                    const std::vector<CAmount>& expected_input_amounts, const CoinSelectionParams& cs_params = default_cs_params,
+                                    int max_selection_weight = MAX_STANDARD_TX_WEIGHT, bool allow_all_smaller = true)
+{
+    SelectionResult expected_result(CAmount(0), SelectionAlgorithm::LOWEST_LARGER);
+    for (CAmount input_amount : expected_input_amounts) {
+        expected_result.AddInput(MakeCoin(input_amount, /*is_eff_value=*/!cs_params.m_subtract_fee_outputs, cs_params));
+    }
+    const auto result = SelectCoinsLowestLarger(utxo_pool, selection_target, change_target, cs_params.rng_fast, max_selection_weight, allow_all_smaller);
+    BOOST_CHECK_MESSAGE(result, "Falsy result in LowestLarger-Success: " + test_title);
+    if (!result) return;
+    BOOST_CHECK_MESSAGE(HaveEquivalentValues(expected_result, *result), strprintf("Result mismatch in LowestLarger-Success: %s. Expected %s, but got %s", test_title, InputAmountsToString(expected_result), InputAmountsToString(*result)));
+    const CAmount selected{cs_params.m_subtract_fee_outputs ? result->GetSelectedValue() : result->GetSelectedEffectiveValue()};
+    BOOST_CHECK(selected >= selection_target);
+    BOOST_CHECK(result->GetWeight() <= max_selection_weight);
+    BOOST_CHECK(result->GetAlgo() == SelectionAlgorithm::LOWEST_LARGER);
+}
+
+static void TestLowestLargerFail(std::string test_title, std::vector<OutputGroup>& utxo_pool, const CAmount& selection_target, const CAmount& change_target,
+                                 const CoinSelectionParams& cs_params = default_cs_params, int max_selection_weight = MAX_STANDARD_TX_WEIGHT,
+                                 const bool expect_max_weight_exceeded = false, bool allow_all_smaller = true)
+{
+    const auto result = SelectCoinsLowestLarger(utxo_pool, selection_target, change_target, cs_params.rng_fast, max_selection_weight, allow_all_smaller);
+    BOOST_CHECK_MESSAGE(!result, "LowestLarger-Fail: " + test_title);
+    bool max_weight_exceeded = util::ErrorString(result).original.find("The inputs size exceeds the maximum weight") != std::string::npos;
+    BOOST_CHECK_MESSAGE(expect_max_weight_exceeded == max_weight_exceeded, "LowestLarger-Fail error mismatch: " + test_title);
+}
+
+BOOST_AUTO_TEST_CASE(lowest_larger_test)
+{
+    for (int feerate : FEERATES) {
+        const CoinSelectionParams cs_params = init_cs_params(feerate);
+        std::vector<OutputGroup> utxo_pool;
+        TestLowestLargerFail("Empty UTXO pool", utxo_pool, /*selection_target=*/1 * CENT, /*change_target=*/CENT / 2, cs_params);
+
+        AddCoins(utxo_pool, {1 * CENT, 3 * CENT, 5 * CENT}, cs_params);
+        TestLowestLargerSuccess("Exact match", utxo_pool, /*selection_target=*/3 * CENT, /*change_target=*/CENT / 2, {3 * CENT}, cs_params);
+        TestLowestLargerSuccess("Smallest UTXO covering target and change target", utxo_pool, 2 * CENT, CENT / 2, {3 * CENT}, cs_params);
+        TestLowestLargerSuccess("Exactly target plus change target", utxo_pool, 2'500'000, CENT / 2, {3 * CENT}, cs_params);
+        TestLowestLargerSuccess("One sat short of target plus change target skips UTXO", utxo_pool, 2'500'001, CENT / 2, {5 * CENT}, cs_params);
+        TestLowestLargerSuccess("Zero change target selects smallest UTXO above target", utxo_pool, 2 * CENT, /*change_target=*/0, {3 * CENT}, cs_params);
+        TestLowestLargerSuccess("Single UTXO preferred over combining smaller ones", utxo_pool, 3'500'000, CENT / 2, {5 * CENT}, cs_params);
+        TestLowestLargerSuccess("No single UTXO large enough: greedily pack largest smaller UTXOs", utxo_pool, 8 * CENT, 1 * CENT, {3 * CENT, 5 * CENT}, cs_params);
+        TestLowestLargerSuccess("Spend everything", utxo_pool, 9 * CENT, 1 * CENT, {1 * CENT, 3 * CENT, 5 * CENT}, cs_params);
+        TestLowestLargerFail("Spend more than available", utxo_pool, 9 * CENT + 1, 1 * CENT, cs_params);
+
+        // Disabling allow_all_smaller prevents combining smaller UTXOs while still allowing single-group matches
+        TestLowestLargerSuccess("allow_all_smaller=false still picks exact match", utxo_pool, 3 * CENT, CENT / 2, {3 * CENT}, cs_params, MAX_STANDARD_TX_WEIGHT, /*allow_all_smaller=*/false);
+        TestLowestLargerSuccess("allow_all_smaller=false still picks lowest larger", utxo_pool, 2 * CENT, CENT / 2, {3 * CENT}, cs_params, MAX_STANDARD_TX_WEIGHT, /*allow_all_smaller=*/false);
+        TestLowestLargerFail("allow_all_smaller=false skips all-smaller fallback", utxo_pool, 8 * CENT, 1 * CENT, cs_params, MAX_STANDARD_TX_WEIGHT, /*expect_max_weight_exceeded=*/false, /*allow_all_smaller=*/false);
+
+        std::vector<OutputGroup> exact_sum_pool;
+        AddCoins(exact_sum_pool, {1 * CENT, 3 * CENT, 10 * CENT}, cs_params);
+        TestLowestLargerSuccess("Smaller UTXOs sum to target exactly", exact_sum_pool, 4 * CENT, 1 * CENT, {1 * CENT, 3 * CENT}, cs_params);
+        TestLowestLargerSuccess("allow_all_smaller=false skips exact sum of smaller UTXOs", exact_sum_pool, 4 * CENT, 1 * CENT, {10 * CENT}, cs_params, MAX_STANDARD_TX_WEIGHT, /*allow_all_smaller=*/false);
+        // Exact sum of smaller UTXOs exceeds max weight: fall back to lowest_larger if present, else weight error
+        TestLowestLargerSuccess("Exact sum too heavy falls back to lowest larger", exact_sum_pool, 4 * CENT, 1 * CENT, {10 * CENT}, cs_params, /*max_selection_weight=*/4 * P2WPKH_INPUT_VSIZE);
+        std::vector<OutputGroup> exact_sum_no_ll_pool;
+        AddCoins(exact_sum_no_ll_pool, {1 * CENT, 3 * CENT}, cs_params);
+        TestLowestLargerFail("Exact sum too heavy with no lowest larger returns weight error", exact_sum_no_ll_pool, 4 * CENT, 1 * CENT, cs_params, /*max_selection_weight=*/4 * P2WPKH_INPUT_VSIZE, /*expect_max_weight_exceeded=*/true);
+
+        // UTXOs heavier than the maximum weight are ignored (including exact matches)
+        std::vector<OutputGroup> heavy_pool;
+        AddCoins(heavy_pool, {1 * CENT, 3 * CENT}, cs_params);
+        heavy_pool.push_back(MakeCoin(50 * CENT, true, cs_params, /*custom_spending_vsize=*/1000));
+        TestLowestLargerSuccess("Heavy lowest larger is skipped", heavy_pool, 3'500'000, CENT / 2, {1 * CENT, 3 * CENT}, cs_params, /*max_selection_weight=*/4 * 500);
+        TestLowestLargerFail("Only a heavy UTXO is large enough", heavy_pool, 5 * CENT, CENT / 2, cs_params, /*max_selection_weight=*/4 * 500, /*expect_max_weight_exceeded=*/true);
+        TestLowestLargerFail("Heavy exact match is ignored", heavy_pool, 50 * CENT, CENT / 2, cs_params, /*max_selection_weight=*/4 * 500, /*expect_max_weight_exceeded=*/true);
+
+        // Multi-group fallback packs only as many smaller UTXOs as needed to reach target within max weight
+        std::vector<OutputGroup> many_pool;
+        AddDuplicateCoins(many_pool, /*count=*/100, /*amount=*/5 * CENT, cs_params);
+        TestLowestLargerSuccess("Four smaller UTXOs suffice at exact weight boundary", many_pool, 20 * CENT, 1 * CENT, std::vector<CAmount>(4, 5 * CENT), cs_params, /*max_selection_weight=*/4 * 4 * P2WPKH_INPUT_VSIZE);
+        TestLowestLargerFail("Four smaller UTXOs exceed exact weight boundary by 1", many_pool, 20 * CENT, 1 * CENT, cs_params, /*max_selection_weight=*/4 * 4 * P2WPKH_INPUT_VSIZE - 1, /*expect_max_weight_exceeded=*/true);
+
+        // Tight weight limit with many tiny UTXOs: descending amount packing succeeds without sweeping dust
+        std::vector<OutputGroup> tight_pool;
+        AddDuplicateCoins(tight_pool, /*count=*/5, /*amount=*/10 * CENT, cs_params);
+        AddDuplicateCoins(tight_pool, /*count=*/200, /*amount=*/1'000, cs_params);
+        TestLowestLargerSuccess("Tight weight skips tiny UTXOs via descending packing", tight_pool, 49 * CENT, 10 * CENT, std::vector<CAmount>(5, 10 * CENT), cs_params, /*max_selection_weight=*/5 * 4 * P2WPKH_INPUT_VSIZE);
+
+        // Density fallback: descending by amount fills weight with heavy low-density UTXOs; density pass succeeds
+        std::vector<OutputGroup> density_pool;
+        density_pool.push_back(MakeCoin(18 * CENT, true, cs_params, /*custom_spending_vsize=*/400));
+        density_pool.push_back(MakeCoin(18 * CENT, true, cs_params, /*custom_spending_vsize=*/400));
+        AddDuplicateCoins(density_pool, /*count=*/6, /*amount=*/10 * CENT, cs_params);
+        // Max weight = 800 vB (3200 WU), target = 55 CENT (change_target = 10 CENT):
+        // Descending amount picks 2x400vB = 36 CENT (full weight, fails); density picks 6xP2WPKH = 60 CENT (408 vB, succeeds).
+        TestLowestLargerSuccess("Density fallback succeeds when descending amount exceeds weight", density_pool, 55 * CENT, 10 * CENT, std::vector<CAmount>(6, 10 * CENT), cs_params, /*max_selection_weight=*/4 * 800);
+
+        // SFFO uses nominal value rather than effective value
+        CoinSelectionParams sffo_params = cs_params;
+        sffo_params.m_subtract_fee_outputs = true;
+        std::vector<OutputGroup> sffo_pool;
+        sffo_pool.push_back(MakeCoin(1 * CENT, /*is_eff_value=*/false, sffo_params));
+        sffo_pool.push_back(MakeCoin(3 * CENT, /*is_eff_value=*/false, sffo_params));
+        TestLowestLargerSuccess("SFFO exact match uses nominal value", sffo_pool, 3 * CENT, CENT / 2, {3 * CENT}, sffo_params);
+        TestLowestLargerSuccess("SFFO all smaller uses nominal value", sffo_pool, 4 * CENT, CENT / 2, {1 * CENT, 3 * CENT}, sffo_params);
+
+        // Multi-output OutputGroup is treated atomically
+        std::vector<OutputGroup> grouped_pool;
+        OutputGroup multi_group(cs_params);
+        multi_group.Insert(MakeCoin(2 * CENT, true, cs_params).m_outputs[0], /*ancestors=*/0, /*cluster_count=*/0);
+        multi_group.Insert(MakeCoin(3 * CENT, true, cs_params).m_outputs[0], /*ancestors=*/0, /*cluster_count=*/0);
+        grouped_pool.push_back(multi_group);
+        grouped_pool.push_back(MakeCoin(1 * CENT, true, cs_params));
+        TestLowestLargerSuccess("Multi-output group selected as lowest larger", grouped_pool, 4 * CENT, CENT / 2, {2 * CENT, 3 * CENT}, cs_params);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(lowest_larger_negative_effective_value_test)
+{
+    // Lowest Larger runs on the mixed pool: negative-effective-value UTXOs are included in an exact-sum sweep,
+    // but are omitted from the greedy multi-group fallback so they neither waste fees nor block positive UTXOs
+    const CAmount negative_ev{-100}; // nValue is the input fee minus 100 sats
+    std::vector<OutputGroup> utxo_pool;
+    AddCoins(utxo_pool, {1 * CENT, 3 * CENT, negative_ev});
+    TestLowestLargerSuccess("Exact sum of all smaller groups sweeps negative effective value UTXO", utxo_pool, 4 * CENT + negative_ev, CENT / 2, {1 * CENT, 3 * CENT, negative_ev});
+    TestLowestLargerSuccess("Greedy fallback omits negative effective value UTXO", utxo_pool, 3'500'000, CENT / 2, {1 * CENT, 3 * CENT});
+    TestLowestLargerSuccess("Negative effective value UTXO not needed for a single UTXO", utxo_pool, 2 * CENT, CENT / 2, {3 * CENT});
+    // Positive UTXOs alone still fund the target despite a negative-effective-value UTXO in the pool
+    TestLowestLargerSuccess("Negative effective value UTXO does not block funding from positive UTXOs", utxo_pool, 4 * CENT, 1 * CENT, {1 * CENT, 3 * CENT});
+}
+
+BOOST_AUTO_TEST_CASE(lowest_larger_tie_break_test)
+{
+    // Among equally valued lowest-larger candidates, each is picked with positive probability
+    std::vector<OutputGroup> utxo_pool;
+    AddDuplicateCoins(utxo_pool, /*count=*/3, /*amount=*/5 * CENT);
+    AddCoins(utxo_pool, {7 * CENT});
+    std::set<COutPoint> picked;
+    FastRandomContext rng{/*fDeterministic=*/true};
+    for (size_t i = 0; i < 100; ++i) {
+        const auto result = SelectCoinsLowestLarger(utxo_pool, 4 * CENT, CENT / 2, rng, MAX_STANDARD_TX_WEIGHT);
+        BOOST_REQUIRE(result);
+        BOOST_REQUIRE_EQUAL(result->GetInputSet().size(), 1U);
+        BOOST_CHECK_EQUAL(result->GetSelectedEffectiveValue(), 5 * CENT);
+        picked.insert((*result->GetInputSet().begin())->outpoint);
+    }
+    BOOST_CHECK_EQUAL(picked.size(), 3U);
+
+    // Among equally valued exact-match candidates, each is also picked with positive probability
+    picked.clear();
+    for (size_t i = 0; i < 100; ++i) {
+        const auto result = SelectCoinsLowestLarger(utxo_pool, 5 * CENT, CENT / 2, rng, MAX_STANDARD_TX_WEIGHT);
+        BOOST_REQUIRE(result);
+        BOOST_REQUIRE_EQUAL(result->GetInputSet().size(), 1U);
+        BOOST_CHECK_EQUAL(result->GetSelectedEffectiveValue(), 5 * CENT);
+        picked.insert((*result->GetInputSet().begin())->outpoint);
+    }
+    BOOST_CHECK_EQUAL(picked.size(), 3U);
+}
+
 BOOST_AUTO_TEST_CASE(prune_selection_test)
 {
     // Above the long-term feerate (default 10 s/vB) every input adds waste

@@ -174,6 +174,78 @@ static void BnBExhaustion(benchmark::Bench& bench)
         });
 }
 
+/** Pool of n P2WPKH UTXOs, none of which covers the target alone: Lowest Larger accumulates UTXOs in
+ * descending order until the target is reached. */
+static CAmount make_fragmented_pool(size_t n, std::vector<OutputGroup>& utxo_pool, const CoinSelectionParams& params)
+{
+    utxo_pool.clear();
+    utxo_pool.reserve(n);
+    FastRandomContext rng{/*fDeterministic=*/true};
+    constexpr int P2WPKH_INPUT_BYTES{68};
+    const CAmount fee{params.m_effective_feerate.GetFee(P2WPKH_INPUT_BYTES)};
+    CAmount total{0};
+    for (size_t i = 0; i < n; ++i) {
+        const CAmount value{10'000 + CAmount(rng.randrange(1'000'000))};
+        const CTransaction tx{/*inputs=*/{}, /*outputs=*/{CTxOut{value, CScript{}}}, /*version=*/CTransaction::CURRENT_VERSION, /*locktime=*/uint32_t(i)};
+        COutput output(COutPoint(tx.GetHash(), 0), tx.vout.at(0), /*depth=*/6, /*input_bytes=*/P2WPKH_INPUT_BYTES, /*solvable=*/true, /*safe=*/true, /*time=*/0, /*from_me=*/true, /*fees=*/fee);
+        utxo_pool.emplace_back(params);
+        utxo_pool.back().Insert(std::make_shared<COutput>(output), /*ancestors=*/0, /*cluster_count=*/0);
+        total += utxo_pool.back().GetSelectionAmount();
+    }
+    return total / 2;
+}
+
+static void LowestLargerFragmented(benchmark::Bench& bench, int n)
+{
+    FastRandomContext setup_rng{/*fDeterministic=*/true};
+    CoinSelectionParams params{setup_rng};
+    params.m_effective_feerate = CFeeRate{5'000};
+    params.m_long_term_feerate = CFeeRate{10'000};
+    std::vector<OutputGroup> base_pool;
+    const CAmount target{make_fragmented_pool(n, base_pool, params)};
+    FastRandomContext rng{/*fDeterministic=*/true};
+    bench.run([&] {
+        auto res{SelectCoinsLowestLarger(base_pool, target, /*change_target=*/50'000, rng, MAX_STANDARD_TX_WEIGHT)};
+        ankerl::nanobench::doNotOptimizeAway(res);
+    });
+}
+
+static void PruneSelection100(benchmark::Bench& bench)
+{
+    FastRandomContext setup_rng{/*fDeterministic=*/true};
+    CoinSelectionParams params{
+        setup_rng,
+        /*change_output_size=*/31,
+        /*change_spend_size=*/68,
+        /*min_change_target=*/50'000,
+        /*effective_feerate=*/CFeeRate{20'000},
+        /*long_term_feerate=*/CFeeRate{10'000},
+        /*discard_feerate=*/CFeeRate{3'000},
+        /*tx_noinputs_size=*/42,
+        /*avoid_partial=*/false,
+    };
+    params.m_change_fee = params.m_effective_feerate.GetFee(params.change_output_size);
+    params.min_viable_change = params.m_discard_feerate.GetFee(params.change_spend_size);
+    params.m_cost_of_change = params.min_viable_change + params.m_change_fee;
+
+    std::vector<OutputGroup> utxo_pool;
+    const CAmount target{make_fragmented_pool(100, utxo_pool, params)};
+    SelectionResult selection(target, SelectionAlgorithm::SRD);
+    for (const OutputGroup& group : utxo_pool) selection.AddInput(group);
+    selection.RecalculateWaste(params.min_viable_change, params.m_cost_of_change, params.m_change_fee);
+
+    bench.run([&] {
+        auto res{PruneSelection(selection, utxo_pool, params)};
+        ankerl::nanobench::doNotOptimizeAway(res);
+    });
+}
+
+static void LowestLargerFragmented100(benchmark::Bench& bench) { LowestLargerFragmented(bench, 100); }
+static void LowestLargerFragmented1000(benchmark::Bench& bench) { LowestLargerFragmented(bench, 1000); }
+
 BENCHMARK(CoinSelection);
 BENCHMARK(BnBExhaustion);
+BENCHMARK(LowestLargerFragmented100);
+BENCHMARK(LowestLargerFragmented1000);
+BENCHMARK(PruneSelection100);
 } // namespace wallet
