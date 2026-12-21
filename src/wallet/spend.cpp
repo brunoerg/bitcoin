@@ -783,7 +783,7 @@ util::Result<SelectionResult> ChooseSelectionResult(interfaces::Chain& chain, co
     }
 
     // If the chosen input set has unconfirmed inputs, check for synergies from overlapping ancestry
-    for (auto& result : results) {
+    const auto apply_bump_fee_discount = [&](SelectionResult& result) -> bool {
         std::vector<COutPoint> outpoints;
         OutputSet coins = result.GetInputSet();
         CAmount summed_bump_fees = 0;
@@ -793,20 +793,36 @@ util::Result<SelectionResult> ChooseSelectionResult(interfaces::Chain& chain, co
             summed_bump_fees += coin->ancestor_bump_fees;
         }
         std::optional<CAmount> combined_bump_fee = chain.calculateCombinedBumpFee(outpoints, coin_selection_params.m_effective_feerate);
-        if (!combined_bump_fee.has_value()) {
-            return util::Error{_("Failed to calculate bump fees, because unconfirmed UTXOs depend on an enormous cluster of unconfirmed transactions.")};
-        }
+        if (!combined_bump_fee.has_value()) return false;
         CAmount bump_fee_overestimate = summed_bump_fees - combined_bump_fee.value();
         // Avoid negative discount if mempool changed between the two bump fee snapshots.
         if (bump_fee_overestimate > 0) {
             result.SetBumpFeeDiscount(bump_fee_overestimate);
         }
         result.RecalculateWaste(coin_selection_params.min_viable_change, coin_selection_params.m_cost_of_change, coin_selection_params.m_change_fee);
+        return true;
+    };
+    for (auto& result : results) {
+        if (!apply_bump_fee_discount(result)) {
+            return util::Error{_("Failed to calculate bump fees, because unconfirmed UTXOs depend on an enormous cluster of unconfirmed transactions.")};
+        }
     }
 
     // Choose the result with the least waste
     // If the waste is the same, choose the one which spends more inputs.
-    return *std::min_element(results.begin(), results.end());
+    const SelectionResult& best{*std::min_element(results.begin(), results.end())};
+
+    // Above the long-term feerate, every unnecessary input costs more now than later: drop those whose removal lowers the waste
+    if (coin_selection_params.m_effective_feerate > coin_selection_params.m_long_term_feerate) {
+        // PruneSelection needs the pool the selection was made from, and the positive and mixed pools may group
+        // the same outputs differently. Only Knapsack runs on the mixed pool: a selection matched against
+        // the wrong pool is silently left unpruned.
+        const auto& pool{best.GetAlgo() == SelectionAlgorithm::KNAPSACK ? groups.mixed_group : groups.positive_group};
+        if (auto pruned{PruneSelection(best, pool, coin_selection_params)}) {
+            if (apply_bump_fee_discount(*pruned) && *pruned < best) return *pruned;
+        }
+    }
+    return best;
 }
 
 util::Result<SelectionResult> SelectCoins(const CWallet& wallet, CoinsResult& available_coins, const CoinsResult& pre_set_inputs,

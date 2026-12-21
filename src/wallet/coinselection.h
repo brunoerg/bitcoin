@@ -469,6 +469,25 @@ util::Result<SelectionResult> CoinGrinder(std::vector<OutputGroup>& utxo_pool, c
 util::Result<SelectionResult> SelectCoinsSRD(const std::vector<OutputGroup>& utxo_pool, CAmount target_value, CAmount change_fee, FastRandomContext& rng,
                                              int max_selection_weight);
 
+/** Remove unnecessary OutputGroups from a selection. Groups of `selection` are visited in descending order of amount
+ * (ties: higher waste first, then heavier first) and each is dropped if the remaining groups still cover the selection
+ * target and the waste strictly decreases. Drops that would produce change below CHANGE_LOWER are skipped so pruning
+ * does not create near-dust change outputs. When subtracting fees from outputs, drops that would leave a changeless
+ * selection with non-zero excess (0 < excess < min_viable_change) are skipped, as those would subsidize or overpay the
+ * recipient. Meant to be applied to the best selection when the effective feerate exceeds the long-term feerate, where
+ * every unnecessary input costs more now than later. Bump fee discounts are not considered here: the caller recomputes
+ * them and the waste of the result.
+ *
+ * Runs in O(M log m) time for M total outputs in `utxo_pool` and m selected outputs (i.e. O(n·g log(k·g)) for k
+ * selected groups in a pool of n groups of g outputs), and is deterministic.
+ *
+ * @param[in]  selection The selection to prune; all its inputs must belong to whole OutputGroups of `utxo_pool`
+ * @param[in]  utxo_pool The disjoint OutputGroups the selection was made from
+ * @param[in]  params The coin selection parameters the selection was made with (m_subtract_fee_outputs must match)
+ * @returns The pruned selection if at least one group was removed, otherwise, std::nullopt
+ */
+std::optional<SelectionResult> PruneSelection(const SelectionResult& selection, const std::vector<OutputGroup>& utxo_pool, const CoinSelectionParams& params);
+
 // Original coin selection algorithm as a fallback
 util::Result<SelectionResult> KnapsackSolver(std::vector<OutputGroup>& groups, const CAmount& nTargetValue,
                                              CAmount change_target, FastRandomContext& rng, int max_selection_weight);

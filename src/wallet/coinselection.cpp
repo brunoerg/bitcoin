@@ -13,9 +13,12 @@
 #include <util/log.h>
 #include <util/moneystr.h>
 
+#include <algorithm>
+#include <functional>
 #include <numeric>
 #include <optional>
 #include <queue>
+#include <tuple>
 
 namespace wallet {
 // Common selection error across the algorithms
@@ -664,6 +667,76 @@ util::Result<SelectionResult> SelectCoinsSRD(const std::vector<OutputGroup>& utx
         }
     }
     return max_tx_weight_exceeded ? ErrorMaxWeightExceeded() : util::Error();
+}
+
+std::optional<SelectionResult> PruneSelection(const SelectionResult& selection, const std::vector<OutputGroup>& utxo_pool, const CoinSelectionParams& params)
+{
+    // Find the groups that make up the selection
+    const OutputSet& inputs{selection.GetInputSet()};
+    std::vector<const OutputGroup*> selected;
+    size_t matched_outputs{0};
+    for (const OutputGroup& group : utxo_pool) {
+        const size_t in_selection = std::ranges::count_if(group.m_outputs, [&](const auto& output) { return inputs.contains(output); });
+        if (in_selection == 0) continue;
+        // A group that is only partially selected cannot be reasoned about
+        if (in_selection != group.m_outputs.size()) return std::nullopt;
+        selected.push_back(&group);
+        matched_outputs += in_selection;
+    }
+    if (matched_outputs != inputs.size()) return std::nullopt;
+    // Visit the largest groups first (ties: higher waste, then heavier): dropping the smallest ones first would keep
+    // grinding the wallet's UTXOs into amounts that become uneconomic to spend later
+    std::ranges::sort(selected, std::greater{}, [](const OutputGroup* group) {
+        return std::tuple{group->GetSelectionAmount(), group->fee - group->long_term_fee, group->m_weight};
+    });
+
+    const CAmount target{selection.GetTarget()};
+    const CAmount change_fee{params.m_subtract_fee_outputs ? 0 : params.m_change_fee};
+    // Change as computed by SelectionResult::GetChange: 0 if it is not viable
+    const auto change_for = [&](CAmount amount) {
+        const CAmount change{amount - target - change_fee};
+        return change > 0 && change >= params.min_viable_change ? change : 0;
+    };
+    // Waste as computed by SelectionResult::RecalculateWaste, without bump fee discounts
+    const auto waste = [&](CAmount amount, CAmount input_waste) {
+        return input_waste + (change_for(amount) > 0 ? params.m_cost_of_change : amount - target);
+    };
+    CAmount amount{0};
+    CAmount input_waste{0};
+    for (const OutputGroup* group : selected) {
+        amount += group->GetSelectionAmount();
+        input_waste += group->fee - group->long_term_fee;
+    }
+    const CAmount initial_change{amount - target - change_fee};
+    CAmount current_waste{waste(amount, input_waste)};
+    std::vector<bool> keep(selected.size(), true);
+    bool dropped{false};
+    for (size_t i = 0; i < selected.size(); ++i) {
+        // The target is positive, so this also keeps the last remaining group
+        const CAmount new_amount{amount - selected[i]->GetSelectionAmount()};
+        if (new_amount < target) continue;
+        const CAmount new_change{change_for(new_amount)};
+        // Avoid shrinking change below CHANGE_LOWER (matching SRD, CoinGrinder, and Lowest Larger)
+        if (new_change > 0 && new_change < CHANGE_LOWER && new_change < initial_change) continue;
+        // Under SFFO, a changeless selection with non-zero excess would reduce fee deduction from (or even overpay) the recipient
+        if (params.m_subtract_fee_outputs && new_change == 0 && new_amount > target) continue;
+        const CAmount new_input_waste{input_waste - (selected[i]->fee - selected[i]->long_term_fee)};
+        const CAmount new_waste{waste(new_amount, new_input_waste)};
+        if (new_waste < current_waste) {
+            keep[i] = false;
+            dropped = true;
+            amount = new_amount;
+            input_waste = new_input_waste;
+            current_waste = new_waste;
+        }
+    }
+    if (!dropped) return std::nullopt;
+
+    SelectionResult result(target, selection.GetAlgo());
+    for (size_t i = 0; i < selected.size(); ++i) {
+        if (keep[i]) result.AddInput(*selected[i]);
+    }
+    return result;
 }
 
 /** Find a subset of the OutputGroups that is at least as large as, but as close as possible to, the

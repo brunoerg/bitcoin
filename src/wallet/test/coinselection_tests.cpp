@@ -321,5 +321,158 @@ BOOST_AUTO_TEST_CASE(srd_test)
     }
 }
 
+BOOST_AUTO_TEST_CASE(prune_selection_test)
+{
+    // Above the long-term feerate (default 10 s/vB) every input adds waste
+    const CoinSelectionParams cs_params = init_cs_params(/*eff_feerate=*/30'000);
+    std::vector<OutputGroup> utxo_pool;
+    AddCoins(utxo_pool, {1 * CENT, 2 * CENT, 3 * CENT, 10 * CENT}, cs_params);
+    const auto make_selection = [&](const std::vector<OutputGroup>& pool, std::vector<size_t> indices, CAmount target, const CoinSelectionParams& params) {
+        SelectionResult result(target, SelectionAlgorithm::SRD);
+        for (size_t i : indices) result.AddInput(pool[i]);
+        result.RecalculateWaste(params.min_viable_change, params.m_cost_of_change, params.m_change_fee);
+        return result;
+    };
+
+    // Unneeded inputs are dropped while the remainder still covers the target
+    {
+        const SelectionResult selection{make_selection(utxo_pool, {0, 1, 2, 3}, 9 * CENT, cs_params)};
+        auto pruned = PruneSelection(selection, utxo_pool, cs_params);
+        BOOST_REQUIRE(pruned);
+        pruned->RecalculateWaste(cs_params.min_viable_change, cs_params.m_cost_of_change, cs_params.m_change_fee);
+        BOOST_CHECK_EQUAL(InputAmountsToString(*pruned), "[" + util::ToString(10 * CENT + cs_params.m_effective_feerate.GetFee(P2WPKH_INPUT_VSIZE)) + "]");
+        BOOST_CHECK(pruned->GetWaste() < selection.GetWaste());
+        BOOST_CHECK(pruned->GetAlgo() == SelectionAlgorithm::SRD);
+    }
+    // Largest-first order: from {1, 2, 3} with target 3, drops 3 and keeps {1, 2} (smallest-first would keep {3})
+    {
+        const SelectionResult selection{make_selection(utxo_pool, {0, 1, 2}, 3 * CENT, cs_params)};
+        auto pruned = PruneSelection(selection, utxo_pool, cs_params);
+        BOOST_REQUIRE(pruned);
+        pruned->RecalculateWaste(cs_params.min_viable_change, cs_params.m_cost_of_change, cs_params.m_change_fee);
+        BOOST_CHECK_EQUAL(pruned->GetInputSet().size(), 2U);
+        BOOST_CHECK_EQUAL(pruned->GetSelectedEffectiveValue(), 3 * CENT);
+        BOOST_CHECK(pruned->GetWaste() < selection.GetWaste());
+    }
+    // Equal-amount ties drop the higher-waste / heavier group first and keep the lighter one
+    {
+        std::vector<OutputGroup> tie_pool;
+        tie_pool.push_back(MakeCoin(5 * CENT, true, cs_params, /*custom_spending_vsize=*/P2WPKH_INPUT_VSIZE));
+        tie_pool.push_back(MakeCoin(5 * CENT, true, cs_params, /*custom_spending_vsize=*/200));
+        const SelectionResult selection{make_selection(tie_pool, {0, 1}, 4 * CENT, cs_params)};
+        auto pruned = PruneSelection(selection, tie_pool, cs_params);
+        BOOST_REQUIRE(pruned);
+        pruned->RecalculateWaste(cs_params.min_viable_change, cs_params.m_cost_of_change, cs_params.m_change_fee);
+        BOOST_CHECK_EQUAL(pruned->GetInputSet().size(), 1U);
+        BOOST_CHECK_EQUAL(pruned->GetWeight(), 4 * P2WPKH_INPUT_VSIZE);
+        BOOST_CHECK(pruned->GetWaste() < selection.GetWaste());
+    }
+    // Nothing can be dropped: every input is needed
+    {
+        const SelectionResult selection{make_selection(utxo_pool, {0, 1, 2}, 6 * CENT, cs_params)};
+        BOOST_CHECK(!PruneSelection(selection, utxo_pool, cs_params));
+    }
+    // Dropping an unneeded input can turn a selection with change into an exact match without change
+    {
+        const SelectionResult selection{make_selection(utxo_pool, {0, 2}, 3 * CENT, cs_params)};
+        auto pruned = PruneSelection(selection, utxo_pool, cs_params);
+        BOOST_REQUIRE(pruned);
+        BOOST_CHECK_EQUAL(pruned->GetInputSet().size(), 1U);
+        BOOST_CHECK_EQUAL(pruned->GetSelectedEffectiveValue(), 3 * CENT);
+    }
+    // Dropping an input is rejected when waste does not strictly decrease (e.g. at or below LTFRE)
+    {
+        for (int low_feerate : {5'000, 10'000}) {
+            const CoinSelectionParams low_params = init_cs_params(low_feerate);
+            std::vector<OutputGroup> low_pool;
+            AddCoins(low_pool, {2 * CENT, 3 * CENT}, low_params);
+            const SelectionResult selection{make_selection(low_pool, {0, 1}, 1 * CENT, low_params)};
+            BOOST_CHECK(!PruneSelection(selection, low_pool, low_params));
+        }
+    }
+    // Dropping an input is rejected when it would produce change below CHANGE_LOWER, and allowed at >= CHANGE_LOWER
+    {
+        const CAmount change_fee{cs_params.m_change_fee};
+        std::vector<OutputGroup> change_pool;
+        AddCoins(change_pool, {3 * CENT + change_fee + CHANGE_LOWER - 1, 1 * CENT}, cs_params);
+        const SelectionResult near_dust_sel{make_selection(change_pool, {0, 1}, 3 * CENT, cs_params)};
+        BOOST_CHECK(!PruneSelection(near_dust_sel, change_pool, cs_params));
+
+        std::vector<OutputGroup> healthy_pool;
+        AddCoins(healthy_pool, {3 * CENT + change_fee + CHANGE_LOWER, 1 * CENT}, cs_params);
+        const SelectionResult healthy_sel{make_selection(healthy_pool, {0, 1}, 3 * CENT, cs_params)};
+        auto pruned = PruneSelection(healthy_sel, healthy_pool, cs_params);
+        BOOST_REQUIRE(pruned);
+        BOOST_CHECK_EQUAL(pruned->GetInputSet().size(), 1U);
+    }
+    // SFFO: exact match (zero excess) and viable-change prunes are allowed, while changeless non-zero excess is skipped
+    {
+        CoinSelectionParams sffo_params = cs_params;
+        sffo_params.m_subtract_fee_outputs = true;
+        sffo_params.min_viable_change = 0;
+        std::vector<OutputGroup> sffo_pool;
+        sffo_pool.push_back(MakeCoin(1 * CENT, /*is_eff_value=*/false, sffo_params));
+        sffo_pool.push_back(MakeCoin(3 * CENT, /*is_eff_value=*/false, sffo_params));
+        const SelectionResult selection{make_selection(sffo_pool, {0, 1}, 3 * CENT, sffo_params)};
+        auto pruned = PruneSelection(selection, sffo_pool, sffo_params);
+        BOOST_REQUIRE(pruned);
+        pruned->RecalculateWaste(sffo_params.min_viable_change, sffo_params.m_cost_of_change, sffo_params.m_change_fee);
+        BOOST_CHECK_EQUAL(pruned->GetInputSet().size(), 1U);
+        BOOST_CHECK_EQUAL(pruned->GetSelectedValue(), 3 * CENT);
+        BOOST_CHECK(pruned->GetWaste() < selection.GetWaste());
+
+        // Non-zero excess below min_viable_change must not be pruned under SFFO (would subsidize or overpay recipient)
+        sffo_params.min_viable_change = 1'000;
+        std::vector<OutputGroup> sffo_excess_pool;
+        sffo_excess_pool.push_back(MakeCoin(3 * CENT + 500, /*is_eff_value=*/false, sffo_params));
+        sffo_excess_pool.push_back(MakeCoin(1 * CENT, /*is_eff_value=*/false, sffo_params));
+        const SelectionResult excess_sel{make_selection(sffo_excess_pool, {0, 1}, 3 * CENT, sffo_params)};
+        BOOST_CHECK(!PruneSelection(excess_sel, sffo_excess_pool, sffo_params));
+    }
+    // Multi-output OutputGroup is pruned atomically, and partially selected groups are rejected
+    {
+        std::vector<OutputGroup> grouped_pool;
+        OutputGroup multi_group(cs_params);
+        multi_group.Insert(MakeCoin(1 * CENT, true, cs_params).m_outputs[0], /*ancestors=*/0, /*cluster_count=*/0);
+        multi_group.Insert(MakeCoin(1 * CENT, true, cs_params).m_outputs[0], /*ancestors=*/0, /*cluster_count=*/0);
+        grouped_pool.push_back(multi_group);
+        grouped_pool.push_back(MakeCoin(5 * CENT, true, cs_params));
+
+        const SelectionResult full_sel{make_selection(grouped_pool, {0, 1}, 4 * CENT, cs_params)};
+        auto pruned = PruneSelection(full_sel, grouped_pool, cs_params);
+        BOOST_REQUIRE(pruned);
+        BOOST_CHECK_EQUAL(pruned->GetInputSet().size(), 1U);
+        BOOST_CHECK_EQUAL(pruned->GetSelectedEffectiveValue(), 5 * CENT);
+
+        SelectionResult partial_sel(4 * CENT, SelectionAlgorithm::SRD);
+        partial_sel.AddInput(grouped_pool[1]);
+        partial_sel.AddInputs({multi_group.m_outputs[0]}, /*subtract_fee_outputs=*/false);
+        BOOST_CHECK(!PruneSelection(partial_sel, grouped_pool, cs_params));
+    }
+    // Negative-effective-value UTXO in a mixed pool is dropped above LTFRE
+    {
+        std::vector<OutputGroup> mixed_pool;
+        AddCoins(mixed_pool, {3 * CENT, -100}, cs_params);
+        const SelectionResult selection{make_selection(mixed_pool, {0, 1}, 2 * CENT, cs_params)};
+        auto pruned = PruneSelection(selection, mixed_pool, cs_params);
+        BOOST_REQUIRE(pruned);
+        BOOST_CHECK_EQUAL(pruned->GetInputSet().size(), 1U);
+        BOOST_CHECK_EQUAL(pruned->GetSelectedEffectiveValue(), 3 * CENT);
+    }
+    // A single-input selection is never pruned
+    {
+        const SelectionResult selection{make_selection(utxo_pool, {3}, 1 * CENT, cs_params)};
+        BOOST_CHECK(!PruneSelection(selection, utxo_pool, cs_params));
+    }
+    // Selections with inputs from outside the pool are left alone
+    {
+        std::vector<OutputGroup> other_pool;
+        AddCoins(other_pool, {4 * CENT}, cs_params);
+        SelectionResult selection{make_selection(utxo_pool, {0, 3}, 1 * CENT, cs_params)};
+        selection.AddInput(other_pool[0]);
+        BOOST_CHECK(!PruneSelection(selection, utxo_pool, cs_params));
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace wallet

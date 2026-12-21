@@ -13,7 +13,9 @@
 #include <test/util/setup_common.h>
 #include <util/check.h>
 
+#include <algorithm>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -478,6 +480,90 @@ FUZZ_TARGET(coinselection_srd) {
 
 FUZZ_TARGET(coinselection_knapsack) {
     FuzzCoinSelectionAlgorithm<CoinSelectionAlgorithm::KNAPSACK>(buffer);
+}
+
+// PruneSelection is not a coin selection algorithm but a pass over an existing selection. Prune arbitrary funded
+// selections, rather than only those that a coin selection algorithm would produce.
+FUZZ_TARGET(coinselection_prune)
+{
+    FuzzedDataProvider fuzzed_data_provider{buffer.data(), buffer.size()};
+
+    FastRandomContext fast_random_context{/*fDeterministic=*/true};
+    CoinSelectionParams coin_params{fast_random_context};
+    coin_params.m_subtract_fee_outputs = fuzzed_data_provider.ConsumeBool();
+    coin_params.m_long_term_feerate = CFeeRate{ConsumeMoney(fuzzed_data_provider, /*max=*/COIN)};
+    coin_params.m_effective_feerate = CFeeRate{ConsumeMoney(fuzzed_data_provider, /*max=*/COIN)};
+    // Discard feerate must be at least dust relay feerate
+    coin_params.m_discard_feerate = CFeeRate{fuzzed_data_provider.ConsumeIntegralInRange<CAmount>(DUST_RELAY_TX_FEE, COIN)};
+    coin_params.change_output_size = fuzzed_data_provider.ConsumeIntegralInRange(1, MAX_SCRIPT_SIZE);
+    coin_params.change_spend_size = fuzzed_data_provider.ConsumeIntegralInRange<int>(41, 1000);
+    coin_params.m_change_fee = coin_params.m_effective_feerate.GetFee(coin_params.change_output_size);
+    const auto change_spend_fee{coin_params.m_discard_feerate.GetFee(coin_params.change_spend_size)};
+    coin_params.m_cost_of_change = coin_params.m_change_fee + change_spend_fee;
+    const CScript change_out_script{CScript() << std::vector<unsigned char>(coin_params.change_output_size, OP_TRUE)};
+    const auto dust{GetDustThreshold(CTxOut{/*nValueIn=*/0, change_out_script}, coin_params.m_discard_feerate)};
+    coin_params.min_viable_change = std::max(change_spend_fee + 1, dust);
+
+    int next_locktime{0};
+    std::vector<COutput> coins;
+    CreateCoins(fuzzed_data_provider, coins, coin_params, next_locktime);
+    std::vector<OutputGroup> pool;
+    GroupCoins(fuzzed_data_provider, coins, coin_params, /*positive_only=*/fuzzed_data_provider.ConsumeBool(), pool);
+
+    // Select any subset of the groups, and a target that it covers
+    std::vector<const OutputGroup*> selected;
+    CAmount base_amount{0};
+    for (const OutputGroup& group : pool) {
+        if (fuzzed_data_provider.ConsumeBool()) continue;
+        selected.push_back(&group);
+        base_amount += group.GetSelectionAmount();
+    }
+    if (base_amount <= 0) return;
+    const CAmount target{fuzzed_data_provider.ConsumeIntegralInRange<CAmount>(1, base_amount)};
+
+    const auto make_selection = [&](const OutputGroup* skip) {
+        // The label is irrelevant to pruning
+        SelectionResult selection{target, SelectionAlgorithm::MANUAL};
+        for (const OutputGroup* group : selected) {
+            if (group != skip) selection.AddInput(*group);
+        }
+        selection.RecalculateWaste(coin_params.min_viable_change, coin_params.m_cost_of_change, coin_params.m_change_fee);
+        return selection;
+    };
+    const SelectionResult base{make_selection(/*skip=*/nullptr)};
+    auto pruned{PruneSelection(base, pool, coin_params)};
+
+    if (pruned) {
+        pruned->RecalculateWaste(coin_params.min_viable_change, coin_params.m_cost_of_change, coin_params.m_change_fee);
+        // Pruning only removes inputs, keeps the selection funded, and strictly lowers the waste
+        assert(!pruned->GetInputSet().empty());
+        assert(pruned->GetInputSet().size() < base.GetInputSet().size());
+        assert(pruned->GetWeight() < base.GetWeight());
+        for (const auto& input : pruned->GetInputSet()) assert(base.GetInputSet().contains(input));
+        const CAmount amount{coin_params.m_subtract_fee_outputs ? pruned->GetSelectedValue() : pruned->GetSelectedEffectiveValue()};
+        assert(amount >= target);
+        assert(pruned->GetWaste() < base.GetWaste());
+        assert(pruned->GetTarget() == target);
+        assert(pruned->GetAlgo() == base.GetAlgo());
+        const CAmount change{pruned->GetChange(coin_params.min_viable_change, coin_params.m_change_fee)};
+        // Change is only left below CHANGE_LOWER if pruning did not shrink it
+        if (change > 0 && change < CHANGE_LOWER) assert(amount >= base_amount);
+        if (coin_params.m_subtract_fee_outputs && change == 0) assert(amount == target);
+        return;
+    }
+
+    // Nothing was pruned: removing any single group must be disallowed or not lower the waste
+    const CAmount change_fee{coin_params.m_subtract_fee_outputs ? 0 : coin_params.m_change_fee};
+    const CAmount base_change{base_amount - target - change_fee};
+    for (const OutputGroup* group : selected) {
+        const CAmount amount{base_amount - group->GetSelectionAmount()};
+        if (amount < target) continue;
+        const SelectionResult candidate{make_selection(/*skip=*/group)};
+        const CAmount change{candidate.GetChange(coin_params.min_viable_change, coin_params.m_change_fee)};
+        if (change > 0 && change < CHANGE_LOWER && change < base_change) continue;
+        if (coin_params.m_subtract_fee_outputs && change == 0 && amount > target) continue;
+        assert(candidate.GetWaste() >= base.GetWaste());
+    }
 }
 
 } // namespace wallet
