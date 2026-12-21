@@ -758,6 +758,15 @@ util::Result<SelectionResult> ChooseSelectionResult(interfaces::Chain& chain, co
         return util::Error{_("Maximum transaction weight is too low, can not accommodate change output")};
     }
 
+    // Below the long-term feerate, spending more inputs now is cheaper than later: offer the smallest UTXOs.
+    // Skip when BnB already found a changeless match (avoid trading a changeless tx for a multi-input change tx),
+    // and when subtracting fees from outputs, where extra inputs are paid by the recipient rather than change.
+    if (results.empty() && !coin_selection_params.m_subtract_fee_outputs && coin_selection_params.m_effective_feerate < coin_selection_params.m_long_term_feerate) {
+        if (auto sf_result{SelectCoinsSmallestFirst(groups.positive_group, nTargetValue, coin_selection_params.m_min_change_target, max_selection_weight)}) {
+            results.push_back(*sf_result);
+        } else append_error(std::move(sf_result));
+    }
+
     if (coin_selection_params.m_effective_feerate > coin_selection_params.m_long_term_feerate) { // Minimize input set above LTFRE (default: >10 ṩ/vB)
         if (auto cg_result{CoinGrinder(groups.positive_group, nTargetValue, coin_selection_params.m_min_change_target, max_selection_weight)}) {
             cg_result->RecalculateWaste(coin_selection_params.min_viable_change, coin_selection_params.m_cost_of_change, coin_selection_params.m_change_fee);

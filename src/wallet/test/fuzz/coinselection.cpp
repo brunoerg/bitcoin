@@ -141,6 +141,11 @@ FUZZ_TARGET(coin_grinder)
     if (result_ll && result_ll->GetChange(CHANGE_LOWER, coin_params.m_change_fee) > 0) {
         assert(result_ll->GetWeight() >= result_cg->GetWeight());
     }
+
+    auto result_sf = SelectCoinsSmallestFirst(group_pos, target, coin_params.m_min_change_target, MAX_STANDARD_TX_WEIGHT);
+    if (result_sf && result_sf->GetChange(CHANGE_LOWER, coin_params.m_change_fee) > 0) {
+        assert(result_sf->GetWeight() >= result_cg->GetWeight());
+    }
 }
 
 FUZZ_TARGET(coin_grinder_is_optimal)
@@ -353,6 +358,7 @@ enum class CoinSelectionAlgorithm {
     SRD,
     KNAPSACK,
     LOWEST_LARGER,
+    SMALLEST_FIRST,
 };
 
 template<CoinSelectionAlgorithm Algorithm>
@@ -544,6 +550,56 @@ void FuzzCoinSelectionAlgorithm(std::span<const uint8_t> buffer) {
         }
     }
 
+    if constexpr (Algorithm == CoinSelectionAlgorithm::SMALLEST_FIRST) {
+        const CAmount change_target{GenerateChangeTarget(target, coin_params.m_change_fee, fast_random_context)};
+        auto result_sf = SelectCoinsSmallestFirst(group_pos, target, change_target, max_selection_weight);
+
+        // Reference: sort ascending by amount (ties: heavier first) and check exact prefix
+        std::vector<const OutputGroup*> sorted;
+        sorted.reserve(group_pos.size());
+        CAmount pool_amount{0};
+        for (const OutputGroup& group : group_pos) {
+            pool_amount += group.GetSelectionAmount();
+            sorted.push_back(&group);
+        }
+        std::sort(sorted.begin(), sorted.end(), [](const OutputGroup* a, const OutputGroup* b) {
+            if (a->GetSelectionAmount() != b->GetSelectionAmount()) return a->GetSelectionAmount() < b->GetSelectionAmount();
+            return a->m_weight > b->m_weight;
+        });
+        CAmount expected_amount{0};
+        int64_t expected_weight{0};
+        size_t expected_outputs{0};
+        bool expected_weight_error{false};
+        bool expected_ok{false};
+        if (pool_amount >= target + change_target) {
+            for (const OutputGroup* group : sorted) {
+                if (expected_weight + group->m_weight > max_selection_weight) {
+                    expected_weight_error = true;
+                    break;
+                }
+                expected_amount += group->GetSelectionAmount();
+                expected_weight += group->m_weight;
+                expected_outputs += group->m_outputs.size();
+                if (expected_amount >= target + change_target) {
+                    expected_ok = true;
+                    break;
+                }
+            }
+        }
+        assert(bool(result_sf) == expected_ok);
+        if (!result_sf) assert(HasErrorMsg(result_sf) == expected_weight_error);
+        if (result_sf) {
+            const CAmount selected{subtract_fee_outputs ? result_sf->GetSelectedValue() : result_sf->GetSelectedEffectiveValue()};
+            assert(selected == expected_amount && selected >= target + change_target);
+            assert(result_sf->GetWeight() == expected_weight && result_sf->GetWeight() <= max_selection_weight);
+            assert(result_sf->GetInputSet().size() == expected_outputs);
+            assert(result_sf->GetAlgo() == SelectionAlgorithm::SMALLEST_FIRST);
+            result_sf->SetBumpFeeDiscount(ConsumeMoney(fuzzed_data_provider));
+            result_sf->RecalculateWaste(coin_params.min_viable_change, coin_params.m_cost_of_change, coin_params.m_change_fee);
+            result = *result_sf;
+        }
+    }
+
     std::vector<COutput> utxos;
     CAmount new_total_balance{CreateCoins(fuzzed_data_provider, utxos, coin_params, next_locktime)};
     if (new_total_balance > 0) {
@@ -587,6 +643,10 @@ FUZZ_TARGET(coinselection_knapsack) {
 
 FUZZ_TARGET(coinselection_lowest_larger) {
     FuzzCoinSelectionAlgorithm<CoinSelectionAlgorithm::LOWEST_LARGER>(buffer);
+}
+
+FUZZ_TARGET(coinselection_smallest_first) {
+    FuzzCoinSelectionAlgorithm<CoinSelectionAlgorithm::SMALLEST_FIRST>(buffer);
 }
 
 // PruneSelection is not a coin selection algorithm but a pass over an existing selection. Prune arbitrary funded

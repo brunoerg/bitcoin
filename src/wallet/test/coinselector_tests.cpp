@@ -1380,5 +1380,136 @@ BOOST_FIXTURE_TEST_CASE(wallet_coinsresult_test, BasicTestingSetup)
     }
 }
 
+BOOST_AUTO_TEST_CASE(feerate_regime_selection_test)
+{
+    BOOST_CHECK_EQUAL(GetAlgorithmName(SelectionAlgorithm::LOWEST_LARGER), "lowest_larger");
+    BOOST_CHECK_EQUAL(GetAlgorithmName(SelectionAlgorithm::SMALLEST_FIRST), "smallest_first");
+
+    std::unique_ptr<CWallet> wallet = NewWallet(m_node);
+    FastRandomContext rand{/*fDeterministic=*/true};
+    const auto make_params = [&](CAmount eff_feerate_kvb, bool sffo = false) {
+        CoinSelectionParams params{
+            rand,
+            /*change_output_size=*/31,
+            /*change_spend_size=*/68,
+            /*min_change_target=*/50'000,
+            /*effective_feerate=*/CFeeRate(eff_feerate_kvb),
+            /*long_term_feerate=*/CFeeRate(10'000),
+            /*discard_feerate=*/CFeeRate(3'000),
+            /*tx_noinputs_size=*/11 + 31,
+            /*avoid_partial=*/false,
+        };
+        params.m_subtract_fee_outputs = sffo;
+        params.m_change_fee = params.m_effective_feerate.GetFee(params.change_output_size);
+        params.min_viable_change = params.m_discard_feerate.GetFee(params.change_spend_size);
+        params.m_cost_of_change = params.min_viable_change + params.m_change_fee;
+        return params;
+    };
+
+    // 1. Below LTFRE (< 10 sat/vB): Smallest First runs and consolidates small UTXOs when not using SFFO
+    {
+        auto params = make_params(/*eff_feerate_kvb=*/5'000, /*sffo=*/false);
+        CoinsResult coins;
+        for (size_t i = 0; i < 10; ++i) {
+            add_coin(coins, *wallet, 20'000, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        }
+        add_coin(coins, *wallet, 1 * COIN, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        auto result = WITH_LOCK(wallet->cs_wallet, return SelectCoins(*wallet, coins, /*pre_set_inputs=*/{}, 100'000, /*coin_control=*/{}, params));
+        BOOST_REQUIRE(result);
+        BOOST_CHECK_EQUAL(result->GetAlgo(), SelectionAlgorithm::SMALLEST_FIRST);
+        BOOST_CHECK_EQUAL(result->GetInputSet().size(), 8U);
+    }
+
+    // 1b. Below LTFRE when BnB finds a changeless match: Smallest First is skipped so the changeless match wins
+    {
+        auto params = make_params(/*eff_feerate_kvb=*/9'000, /*sffo=*/false);
+        CoinsResult coins;
+        for (size_t i = 0; i < 12; ++i) {
+            add_coin(coins, *wallet, 15'000, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        }
+        add_coin(coins, *wallet, 1 * COIN, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        // Add an exact single-UTXO BnB match for 100,000 sat (P2WPKH input size is 68 vB)
+        const CAmount exact_value{100'000 + params.m_effective_feerate.GetFee(68)};
+        add_coin(coins, *wallet, exact_value, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        auto bnb_result = WITH_LOCK(wallet->cs_wallet, return SelectCoins(*wallet, coins, /*pre_set_inputs=*/{}, 100'000, /*coin_control=*/{}, params));
+        BOOST_REQUIRE(bnb_result);
+        BOOST_CHECK_EQUAL(bnb_result->GetAlgo(), SelectionAlgorithm::BNB);
+        BOOST_CHECK_EQUAL(bnb_result->GetInputSet().size(), 1U);
+    }
+
+    // 2. Below LTFRE with SFFO: Smallest First and Lowest Larger all-smaller consolidation are disabled when SRD succeeds
+    {
+        auto params = make_params(/*eff_feerate_kvb=*/5'000, /*sffo=*/true);
+        CoinsResult coins;
+        for (size_t i = 0; i < 200; ++i) {
+            add_coin(coins, *wallet, 5'000, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        }
+        auto result = WITH_LOCK(wallet->cs_wallet, return SelectCoins(*wallet, coins, /*pre_set_inputs=*/{}, 100'000, /*coin_control=*/{}, params));
+        BOOST_REQUIRE(result);
+        BOOST_CHECK_EQUAL(result->GetAlgo(), SelectionAlgorithm::SRD);
+        BOOST_CHECK_LT(result->GetInputSet().size(), 50U);
+    }
+
+    // 3. Below LTFRE with SFFO true sweep: SRD cannot leave change, so Lowest Larger all-smaller still funds the sweep
+    {
+        auto params = make_params(/*eff_feerate_kvb=*/5'000, /*sffo=*/true);
+        CoinsResult coins;
+        for (size_t i = 0; i < 5; ++i) {
+            add_coin(coins, *wallet, 20'000, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        }
+        auto result = WITH_LOCK(wallet->cs_wallet, return SelectCoins(*wallet, coins, /*pre_set_inputs=*/{}, 100'000, /*coin_control=*/{}, params));
+        BOOST_REQUIRE(result);
+        BOOST_CHECK_EQUAL(result->GetAlgo(), SelectionAlgorithm::LOWEST_LARGER);
+        BOOST_CHECK_EQUAL(result->GetInputSet().size(), 5U);
+    }
+
+    // 4. At LTFRE (== 10 sat/vB): Smallest First does not run, and Lowest Larger does not sweep the wallet
+    {
+        auto params = make_params(/*eff_feerate_kvb=*/10'000, /*sffo=*/false);
+        CoinsResult coins;
+        for (size_t i = 0; i < 10; ++i) {
+            add_coin(coins, *wallet, COIN / 2, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        }
+        auto result = WITH_LOCK(wallet->cs_wallet, return SelectCoins(*wallet, coins, /*pre_set_inputs=*/{}, 9 * COIN / 10, /*coin_control=*/{}, params));
+        BOOST_REQUIRE(result);
+        BOOST_CHECK_NE(result->GetAlgo(), SelectionAlgorithm::SMALLEST_FIRST);
+        BOOST_CHECK_EQUAL(result->GetInputSet().size(), 2U);
+    }
+
+    // 5. Above LTFRE in (LTFRE, 3×LTFRE] (20 sat/vB): CoinGrinder runs and finds the minimal 2-input set in a bimodal pool
+    {
+        auto params = make_params(/*eff_feerate_kvb=*/20'000, /*sffo=*/false);
+        CoinsResult coins;
+        add_coin(coins, *wallet, 50'300'000, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        add_coin(coins, *wallet, 50'300'000, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        for (size_t i = 0; i < 20; ++i) {
+            add_coin(coins, *wallet, 3'000'000, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        }
+        auto result = WITH_LOCK(wallet->cs_wallet, return SelectCoins(*wallet, coins, /*pre_set_inputs=*/{}, COIN, /*coin_control=*/{}, params));
+        BOOST_REQUIRE(result);
+        BOOST_CHECK_EQUAL(result->GetAlgo(), SelectionAlgorithm::CG);
+        BOOST_CHECK_EQUAL(result->GetInputSet().size(), 2U);
+    }
+
+    // 6. Above LTFRE (> 10 sat/vB): Lowest Larger winner from mixed_group with negative-EV dust gets pruned
+    {
+        auto params = make_params(/*eff_feerate_kvb=*/20'000, /*sffo=*/false);
+        CoinsResult coins;
+        // Two positive UTXOs of 500k (eff ~498,640 each -> total ~997,280) plus one negative-EV dust UTXO (500 sats, eff -860).
+        // Target 990,000 leaves < CHANGE_LOWER (50,000), so SRD and CoinGrinder fail and BnB misses; Lowest Larger sweeps
+        // all 3 (mixed_group) because results is empty, and PruneSelection drops the negative-EV dust UTXO (increasing change).
+        add_coin(coins, *wallet, 500'000, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        add_coin(coins, *wallet, 500'000, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        add_coin(coins, *wallet, 500, params.m_effective_feerate, /*nAge=*/6, /*fIsFromMe=*/true, /*nInput=*/0, /*spendable=*/true);
+        auto result = WITH_LOCK(wallet->cs_wallet, return SelectCoins(*wallet, coins, /*pre_set_inputs=*/{}, 990'000, /*coin_control=*/{}, params));
+        BOOST_REQUIRE(result);
+        BOOST_CHECK_EQUAL(result->GetAlgo(), SelectionAlgorithm::LOWEST_LARGER);
+        BOOST_CHECK_EQUAL(result->GetInputSet().size(), 2U);
+        for (const auto& input : result->GetInputSet()) {
+            BOOST_CHECK_GT(input->GetEffectiveValue(), 0);
+        }
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace wallet

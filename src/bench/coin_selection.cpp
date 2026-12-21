@@ -175,7 +175,8 @@ static void BnBExhaustion(benchmark::Bench& bench)
 }
 
 /** Pool of n P2WPKH UTXOs, none of which covers the target alone: Lowest Larger accumulates UTXOs in
- * descending order until the target is reached. */
+ * descending order until the target is reached, and Smallest First accumulates them in ascending order
+ * until the target plus change target is reached. */
 static CAmount make_fragmented_pool(size_t n, std::vector<OutputGroup>& utxo_pool, const CoinSelectionParams& params)
 {
     utxo_pool.clear();
@@ -195,7 +196,12 @@ static CAmount make_fragmented_pool(size_t n, std::vector<OutputGroup>& utxo_poo
     return total / 2;
 }
 
-static void LowestLargerFragmented(benchmark::Bench& bench, int n)
+enum class FragmentedAlgo {
+    LOWEST_LARGER,
+    SMALLEST_FIRST,
+};
+
+static void FragmentedPool(benchmark::Bench& bench, FragmentedAlgo algo, size_t n)
 {
     FastRandomContext setup_rng{/*fDeterministic=*/true};
     CoinSelectionParams params{setup_rng};
@@ -203,11 +209,18 @@ static void LowestLargerFragmented(benchmark::Bench& bench, int n)
     params.m_long_term_feerate = CFeeRate{10'000};
     std::vector<OutputGroup> base_pool;
     const CAmount target{make_fragmented_pool(n, base_pool, params)};
-    FastRandomContext rng{/*fDeterministic=*/true};
-    bench.run([&] {
-        auto res{SelectCoinsLowestLarger(base_pool, target, /*change_target=*/50'000, rng, MAX_STANDARD_TX_WEIGHT)};
-        ankerl::nanobench::doNotOptimizeAway(res);
-    });
+    if (algo == FragmentedAlgo::LOWEST_LARGER) {
+        FastRandomContext rng{/*fDeterministic=*/true};
+        bench.run([&] {
+            auto res{SelectCoinsLowestLarger(base_pool, target, /*change_target=*/50'000, rng, MAX_STANDARD_TX_WEIGHT)};
+            ankerl::nanobench::doNotOptimizeAway(res);
+        });
+    } else {
+        bench.run([&] {
+            auto res{SelectCoinsSmallestFirst(base_pool, target, /*change_target=*/50'000, MAX_STANDARD_TX_WEIGHT)};
+            ankerl::nanobench::doNotOptimizeAway(res);
+        });
+    }
 }
 
 static void PruneSelection100(benchmark::Bench& bench)
@@ -240,12 +253,16 @@ static void PruneSelection100(benchmark::Bench& bench)
     });
 }
 
-static void LowestLargerFragmented100(benchmark::Bench& bench) { LowestLargerFragmented(bench, 100); }
-static void LowestLargerFragmented1000(benchmark::Bench& bench) { LowestLargerFragmented(bench, 1000); }
+static void LowestLargerFragmented100(benchmark::Bench& bench) { FragmentedPool(bench, FragmentedAlgo::LOWEST_LARGER, 100); }
+static void LowestLargerFragmented1000(benchmark::Bench& bench) { FragmentedPool(bench, FragmentedAlgo::LOWEST_LARGER, 1000); }
+static void SmallestFirstFragmented100(benchmark::Bench& bench) { FragmentedPool(bench, FragmentedAlgo::SMALLEST_FIRST, 100); }
+static void SmallestFirstFragmented1000(benchmark::Bench& bench) { FragmentedPool(bench, FragmentedAlgo::SMALLEST_FIRST, 1000); }
 
 BENCHMARK(CoinSelection);
 BENCHMARK(BnBExhaustion);
 BENCHMARK(LowestLargerFragmented100);
 BENCHMARK(LowestLargerFragmented1000);
+BENCHMARK(SmallestFirstFragmented100);
+BENCHMARK(SmallestFirstFragmented1000);
 BENCHMARK(PruneSelection100);
 } // namespace wallet

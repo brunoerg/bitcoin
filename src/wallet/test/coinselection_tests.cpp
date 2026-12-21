@@ -474,6 +474,69 @@ BOOST_AUTO_TEST_CASE(lowest_larger_tie_break_test)
     BOOST_CHECK_EQUAL(picked.size(), 3U);
 }
 
+BOOST_AUTO_TEST_CASE(smallest_first_test)
+{
+    for (int feerate : FEERATES) {
+        const CoinSelectionParams cs_params = init_cs_params(feerate);
+        std::vector<OutputGroup> utxo_pool;
+        const auto empty_res = SelectCoinsSmallestFirst(utxo_pool, 1 * CENT, CENT / 2, MAX_STANDARD_TX_WEIGHT);
+        BOOST_CHECK(!empty_res && util::ErrorString(empty_res).empty());
+
+        AddCoins(utxo_pool, {5 * CENT, 1 * CENT, 3 * CENT, 2 * CENT}, cs_params);
+        const auto check = [&](const std::vector<OutputGroup>& pool, CAmount target, CAmount change_target, std::vector<CAmount> expected, const CoinSelectionParams& params, int max_weight = MAX_STANDARD_TX_WEIGHT) {
+            const auto result = SelectCoinsSmallestFirst(pool, target, change_target, max_weight);
+            BOOST_REQUIRE(result);
+            SelectionResult expected_result(CAmount(0), SelectionAlgorithm::SMALLEST_FIRST);
+            for (CAmount amount : expected) {
+                expected_result.AddInput(MakeCoin(amount, /*is_eff_value=*/!params.m_subtract_fee_outputs, params));
+            }
+            BOOST_CHECK_MESSAGE(HaveEquivalentValues(expected_result, *result), "Expected " + InputAmountsToString(expected_result) + ", got " + InputAmountsToString(*result));
+            BOOST_CHECK(result->GetAlgo() == SelectionAlgorithm::SMALLEST_FIRST);
+        };
+        // Accumulates in ascending order until target plus change target is reached
+        check(utxo_pool, 1 * CENT, CENT / 2, {1 * CENT, 2 * CENT}, cs_params);
+        check(utxo_pool, 2 * CENT, 1 * CENT, {1 * CENT, 2 * CENT}, cs_params);
+        check(utxo_pool, 2 * CENT, 1 * CENT + 1, {1 * CENT, 2 * CENT, 3 * CENT}, cs_params);
+        check(utxo_pool, 10 * CENT, 1 * CENT, {1 * CENT, 2 * CENT, 3 * CENT, 5 * CENT}, cs_params);
+        check(utxo_pool, 1 * CENT, /*change_target=*/0, {1 * CENT}, cs_params);
+        // Exact weight boundary succeeds; one weight unit less fails with a weight error
+        check(utxo_pool, 1 * CENT, CENT / 2, {1 * CENT, 2 * CENT}, cs_params, /*max_weight=*/2 * 4 * P2WPKH_INPUT_VSIZE);
+        const auto too_heavy = SelectCoinsSmallestFirst(utxo_pool, 1 * CENT, CENT / 2, /*max_selection_weight=*/2 * 4 * P2WPKH_INPUT_VSIZE - 1);
+        BOOST_CHECK(!too_heavy && util::ErrorString(too_heavy).original.find("The inputs size exceeds the maximum weight") != std::string::npos);
+
+        // Fails with an empty error if target plus change target cannot be reached, even if the pool is heavy
+        const auto insuff = SelectCoinsSmallestFirst(utxo_pool, 10 * CENT, 1 * CENT + 1, /*max_selection_weight=*/4 * P2WPKH_INPUT_VSIZE);
+        BOOST_CHECK(!insuff && util::ErrorString(insuff).empty());
+
+        // Equal amounts break ties heavier-first
+        std::vector<OutputGroup> tie_pool;
+        tie_pool.push_back(MakeCoin(2 * CENT, true, cs_params, /*custom_spending_vsize=*/P2WPKH_INPUT_VSIZE));
+        tie_pool.push_back(MakeCoin(2 * CENT, true, cs_params, /*custom_spending_vsize=*/200));
+        const auto tie_res = SelectCoinsSmallestFirst(tie_pool, 1 * CENT, CENT / 2, MAX_STANDARD_TX_WEIGHT);
+        BOOST_REQUIRE(tie_res);
+        BOOST_CHECK_EQUAL(tie_res->GetInputSet().size(), 1U);
+        BOOST_CHECK_EQUAL(tie_res->GetWeight(), 4 * 200);
+
+        // SFFO uses nominal value
+        CoinSelectionParams sffo_params = cs_params;
+        sffo_params.m_subtract_fee_outputs = true;
+        std::vector<OutputGroup> sffo_pool;
+        sffo_pool.push_back(MakeCoin(3 * CENT, /*is_eff_value=*/false, sffo_params));
+        sffo_pool.push_back(MakeCoin(1 * CENT, /*is_eff_value=*/false, sffo_params));
+        sffo_pool.push_back(MakeCoin(2 * CENT, /*is_eff_value=*/false, sffo_params));
+        check(sffo_pool, 2 * CENT, 1 * CENT, {1 * CENT, 2 * CENT}, sffo_params);
+
+        // Multi-output OutputGroup is treated atomically
+        std::vector<OutputGroup> grouped_pool;
+        OutputGroup multi_group(cs_params);
+        multi_group.Insert(MakeCoin(1 * CENT, true, cs_params).m_outputs[0], /*ancestors=*/0, /*cluster_count=*/0);
+        multi_group.Insert(MakeCoin(1 * CENT, true, cs_params).m_outputs[0], /*ancestors=*/0, /*cluster_count=*/0);
+        grouped_pool.push_back(MakeCoin(3 * CENT, true, cs_params));
+        grouped_pool.push_back(multi_group);
+        check(grouped_pool, 1 * CENT, CENT / 2, {1 * CENT, 1 * CENT}, cs_params);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(prune_selection_test)
 {
     // Above the long-term feerate (default 10 s/vB) every input adds waste

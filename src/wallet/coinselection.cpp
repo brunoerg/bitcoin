@@ -20,6 +20,7 @@
 #include <optional>
 #include <queue>
 #include <tuple>
+#include <utility>
 
 namespace wallet {
 // Common selection error across the algorithms
@@ -772,6 +773,35 @@ util::Result<SelectionResult> SelectCoinsLowestLarger(const std::vector<OutputGr
     return max_weight_exceeded ? ErrorMaxWeightExceeded() : util::Error();
 }
 
+util::Result<SelectionResult> SelectCoinsSmallestFirst(const std::vector<OutputGroup>& utxo_pool, CAmount selection_target, CAmount change_target,
+                                                       int max_selection_weight)
+{
+    const CAmount target_with_change{selection_target + change_target};
+    std::vector<const OutputGroup*> sorted;
+    sorted.reserve(utxo_pool.size());
+    CAmount total_available{0};
+    for (const OutputGroup& group : utxo_pool) {
+        Assume(group.GetSelectionAmount() > 0);
+        total_available += group.GetSelectionAmount();
+        sorted.push_back(&group);
+    }
+    if (total_available < target_with_change) return util::Error();
+    // Ascending amount, ties broken by descending weight
+    std::ranges::sort(sorted, {}, [](const OutputGroup* group) { return std::pair{group->GetSelectionAmount(), -group->m_weight}; });
+
+    SelectionResult result(selection_target, SelectionAlgorithm::SMALLEST_FIRST);
+    CAmount selected_amount{0};
+    for (const OutputGroup* group : sorted) {
+        if (int64_t{result.GetWeight()} + group->m_weight > max_selection_weight) return ErrorMaxWeightExceeded();
+        result.AddInput(*group);
+        selected_amount += group->GetSelectionAmount();
+        if (selected_amount >= target_with_change) return result;
+    }
+    // Not reached: the pool covers target_with_change, so the loop returns before running out of groups
+    Assume(false);
+    return util::Error();
+}
+
 std::optional<SelectionResult> PruneSelection(const SelectionResult& selection, const std::vector<OutputGroup>& utxo_pool, const CoinSelectionParams& params)
 {
     // Find the groups that make up the selection
@@ -1218,6 +1248,7 @@ std::string GetAlgorithmName(const SelectionAlgorithm algo)
     case SelectionAlgorithm::CG: return "cg";
     case SelectionAlgorithm::MANUAL: return "manual";
     case SelectionAlgorithm::LOWEST_LARGER: return "lowest_larger";
+    case SelectionAlgorithm::SMALLEST_FIRST: return "smallest_first";
     } // no default case, so the compiler can warn about missing cases
     AssertUnreachable();
 }

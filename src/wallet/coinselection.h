@@ -136,7 +136,7 @@ struct CoinSelectionParams {
     int change_output_size = 0;
     /** Size of the input to spend a change output in virtual bytes. */
     int change_spend_size = 0;
-    /** Minimum change to target in Lowest Larger and CoinGrinder:
+    /** Minimum change to target in Lowest Larger, Smallest First, and CoinGrinder:
      * select coins to cover the payment and at least this value of change. */
     CAmount m_min_change_target{0};
     /** Minimum amount for creating a change output.
@@ -315,6 +315,7 @@ enum class SelectionAlgorithm : uint8_t
     CG = 3,
     MANUAL = 4,
     LOWEST_LARGER = 5,
+    SMALLEST_FIRST = 6,
 };
 
 std::string GetAlgorithmName(SelectionAlgorithm algo);
@@ -498,6 +499,22 @@ util::Result<SelectionResult> SelectCoinsSRD(const std::vector<OutputGroup>& utx
  */
 util::Result<SelectionResult> SelectCoinsLowestLarger(const std::vector<OutputGroup>& utxo_pool, CAmount selection_target, CAmount change_target,
                                                       FastRandomContext& rng, int max_selection_weight, bool allow_all_smaller = true);
+
+/** Select coins by Smallest First: OutputGroups in ascending order of amount (ties: heavier first) until the
+ * selection target plus the change target is reached. Meant to be run only when the effective feerate is below the
+ * long-term feerate, where spending more inputs now is cheaper than spending them later: it consolidates the wallet's
+ * smallest UTXOs while still producing change.
+ *
+ * Runs in O(n log n) time and O(n) additional memory, and is deterministic.
+ *
+ * @param[in]  utxo_pool    The positive selection-amount OutputGroups eligible for selection (GetSelectionAmount() > 0)
+ * @param[in]  selection_target The target value to select for
+ * @param[in]  change_target The minimum change amount to leave (m_min_change_target)
+ * @param[in]  max_selection_weight The maximum allowed weight for a selection result to be valid
+ * @returns If successful, a valid SelectionResult, otherwise, util::Error
+ */
+util::Result<SelectionResult> SelectCoinsSmallestFirst(const std::vector<OutputGroup>& utxo_pool, CAmount selection_target, CAmount change_target,
+                                                       int max_selection_weight);
 
 /** Remove unnecessary OutputGroups from a selection. Groups of `selection` are visited in descending order of amount
  * (ties: higher waste first, then heavier first) and each is dropped if the remaining groups still cover the selection
